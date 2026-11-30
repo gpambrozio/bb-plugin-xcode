@@ -14,24 +14,24 @@
  */
 
 
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginCliCommand } from "@get-bb/plugin-sdk";
 
 import { XCODE_CHANNEL } from "./src/channel";
-import { CLI_COMMANDS, createCli } from "./src/cli";
+import { buildMergedCli, createCli } from "./src/cli";
 import { rpcContract } from "./src/contract";
 import { Collector, type CollectorProject } from "./src/collector";
 import { DtoMapper } from "./src/dto";
 import { Engine } from "./src/engine";
 import { VERDICT_STATUSES, type Run } from "./src/model";
 import { createRpcHandlers } from "./src/rpc";
+import { ProbeCadence, runProbeIteration } from "./src/probe-cadence";
 import { ScopeSync } from "./src/scope-sync";
 import type { ThreadScope } from "./src/scopes";
 import { pruneShimBundles, isShimInstalled } from "./src/shim";
 import { safely, detach } from "./src/safe";
 import { MIGRATIONS, Store, type Db } from "./src/store";
 import { dataDirOf } from "./src/sim/context";
-import { installSimulators, type SimulatorCliRun } from "./src/sim/wire";
-import { CLI_COMMANDS as SIM_VERBS } from "./src/sim/cli";
+import { installSimulators } from "./src/sim/wire";
 import { hostContract, hostSignals } from "./src/host/contract";
 import { createLauncher, type HostSummary } from "./src/launcher";
 import { RemoteBuilds } from "./src/remote";
@@ -41,14 +41,6 @@ import { ThreadSync } from "./src/thread-sync";
 import { AGENT_INSTRUCTIONS, createTools } from "./src/tools";
 import type { BuildPhase } from "./src/types";
 import type { WrappedDeps } from "./src/wrapped";
-
-/**
- * Share of wall-clock the process probe may consume. A tick costing 40s is
- * followed by an 80s pause, so the probe never exceeds a third of one core's
- * worth of the machine's attention no matter how slow `ps` becomes.
- */
-const PROBE_DUTY_FACTOR = 2;
-const PROBE_MAX_SLEEP_MS = 60_000;
 
 /** Coalescing window for state-change publishes. */
 const PUBLISH_THROTTLE_MS = 300;
@@ -65,25 +57,16 @@ const REMOTE_IDLE_MS = 15_000;
 const HOSTS_TTL_MS = 60_000;
 /** How often the set of watched Macs is re-read. */
 const REMOTE_WATCH_RECONCILE_MS = 2_000;
+/** How often the probe loop refreshes projects and walks DerivedData roots. */
+const DISCOVER_EVERY_MS = 10 * 60_000;
+/** Backoff when `primaryHostId` is null or `system.config()` fails. */
+const HOST_ID_RETRY_MS = 30_000;
 
 const OPPORTUNISTIC_PRUNE_MS = 6 * 3_600_000;
-
-/**
- * The simulator verbs, as one entry.
- *
- * bb validates command names against `[a-z0-9-]+`, so `sim devices` cannot be
- * registered as a name — and registering twenty `sim-<verb>` entries would bury
- * the tracker's own six in `bb xcode --help`. One line advertises the prefix,
- * and `bb xcode sim` with no arguments prints the verb list that
- * `src/sim/cli.ts` already writes for itself.
- */
-const SIMULATOR_CLI_COMMANDS = [
-  {
-    name: "sim",
-    summary: "Look at, and touch, an iOS simulator",
-    usage: `bb xcode sim <verb>  (${SIM_VERBS.map((command) => command.name).join(", ")})`,
-  },
-];
+/** Lightweight non-blocking WAL checkpoint cadence so the WAL stays bounded. */
+const WAL_CHECKPOINT_INTERVAL_MS = 15 * 60_000;
+/** Shorter retention window for `unknown`/`ended` noise rows (toolchain lookups). */
+const NOISE_RETENTION_DAYS = 7;
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define({
@@ -118,9 +101,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     },
     showThreadActivity: {
       type: "boolean",
-      label: "Show build activity in threads",
+      label: "Show thread activity banners",
       description:
-        "Live builds appear as rows above the composer while they run. Tracking continues either way; this only decides whether threads show it.",
+        "Show live builds, verdicts, and sidebar thread status badges in threads. Tracking continues either way; turn this off to hide thread build banners.",
       default: true,
     },
     extraRoots: {
@@ -294,10 +277,19 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * next build asks again.
    */
   let serverHostId: string | null = null;
+  let hostIdRetryAt = 0;
   const resolveHostId = async (): Promise<string | null> => {
     if (serverHostId !== null) return serverHostId;
-    serverHostId = (await bb.sdk.system.config()).primaryHostId ?? null;
-    return serverHostId;
+    const now = Date.now();
+    if (now < hostIdRetryAt) return null;
+    try {
+      serverHostId = (await bb.sdk.system.config()).primaryHostId ?? null;
+      if (serverHostId === null) hostIdRetryAt = now + HOST_ID_RETRY_MS;
+      return serverHostId;
+    } catch (error) {
+      hostIdRetryAt = now + HOST_ID_RETRY_MS;
+      throw error;
+    }
   };
 
   /**
@@ -339,7 +331,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     log: (message) => log.debug(message),
   });
   const collector = new Collector(
-    { store, engine, listProjects, log, dataDir },
+    {
+      store,
+      engine,
+      listProjects,
+      log,
+      dataDir,
+      notBefore: () => Date.now() - current.retentionDays * 86_400_000,
+      now: Date.now,
+    },
     current,
   );
   collectorRef = collector;
@@ -347,14 +347,17 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   // Late-bound: the watcher needs the host client, created further down.
   let remoteWatchRef: RemoteWatch | null = null;
+  let remoteWatchSignal: AbortSignal | null = null;
   const activitiesOn = (hostId: string) => remoteWatchRef?.activitiesOn(hostId) ?? [];
   const dto = new DtoMapper(store, engine, collector, machineName, activitiesOn);
 
   const runRescan = (): void => {
+    if (disposed) return;
     detach(
       async () => {
+        if (disposed) return;
         if (await collector.fullScan(Date.now(), detachRuns.signal)) {
-          publishSoon();
+          if (!disposed) publishSoon();
         }
       },
       (error) => log.warn(`scan failed: ${String(error)}`),
@@ -373,23 +376,62 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     onChanged: publishSoon,
   });
 
-  const unsubscribeThreadChanges = bb.sdk.subscribe({
-    event: "thread:changed",
-    callback(event) {
-      if (
-        disposed ||
-        !event.id ||
-        !(
-          event.metadata?.eventTypes?.includes(
-            "item/backgroundTask/completed",
-          ) || event.metadata?.backgroundActivityChanged
-        )
-      ) {
-        return;
-      }
-      detach(() => threadSync.reconcile(event.id!));
-    },
-  });
+  const unsubscribeRealtime = [
+    bb.sdk.subscribe({
+      event: "thread:changed",
+      callback(event) {
+        if (
+          disposed ||
+          !event.id ||
+          !(
+            event.metadata?.eventTypes?.includes(
+              "item/backgroundTask/completed",
+            ) || event.metadata?.backgroundActivityChanged
+          )
+        ) {
+          return;
+        }
+        detach(() => threadSync.reconcile(event.id!));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "host:changed",
+      callback() {
+        if (disposed) return;
+        hostsAt = 0;
+        detach(async () => {
+          await listHosts();
+          if (disposed) return;
+          if (remoteWatchRef && remoteWatchSignal && !remoteWatchSignal.aborted) {
+            remoteWatchRef.reconcile(remoteWatchSignal);
+          }
+          publishSoon();
+        }, (error) => log.debug(`host refresh failed: ${String(error)}`));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "project:changed",
+      callback() {
+        if (disposed) return;
+        detach(async () => {
+          await collector.refreshProjects(Date.now(), detachRuns.signal);
+          if (!disposed) publishSoon();
+        }, (error) => log.debug(`project refresh failed: ${String(error)}`));
+      },
+    }),
+    bb.sdk.subscribe({
+      event: "environment:changed",
+      callback(event) {
+        if (disposed || !event.id) return;
+        const affected = scopeSync.invalidateEnvironment(event.id);
+        for (const entry of affected) {
+          detach(async () => {
+            if (!disposed) await scopeSync.refresh(entry.threadId, entry.active);
+          });
+        }
+      },
+    }),
+  ];
 
   // Backfill recent verdict-less runs, including cards already rendered in an
   // existing thread before this event consumer was installed.
@@ -428,8 +470,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   // the whole machine.
 
   bb.events.on("thread.active", ({ thread }) => {
+    if (disposed) return;
     scopeSync.markActive(thread.id);
-    detach(() => scopeSync.refresh(thread.id, true));
+    detach(async () => {
+      if (!disposed) await scopeSync.refresh(thread.id, true);
+    });
   });
   bb.events.on("thread.idle", ({ thread }) => scopeSync.deactivate(thread.id));
   bb.events.on("thread.failed", ({ thread }) => scopeSync.deactivate(thread.id));
@@ -440,6 +485,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.events.on("thread.deleted", ({ thread }) => {
     scopeSync.remove(thread.id);
     threadSync.forget(thread.id);
+  });
+  bb.events.on("experimental_host.deleted", ({ host }) => {
+    if (disposed) return;
+    hosts = hosts.filter((entry) => entry.id !== host.id);
+    hostsAt = 0;
+    scopeSync.removeHost(host.id);
+    if (remoteWatchRef && remoteWatchSignal && !remoteWatchSignal.aborted) {
+      remoteWatchRef.reconcile(remoteWatchSignal);
+    }
+    publishSoon();
   });
 
   // -------------------------------------------------------------- shim state
@@ -471,11 +526,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     return shimInstalled ?? false;
   };
 
-  // Warm both caches off the handler path. Overview answers optimistically
+  // Warm caches off the handler path. Overview answers optimistically
   // until these land; the publish corrects any panel that asked too early.
   shimInstalledCached();
   detach(async () => {
-    const available = await collector.isXcodeAvailable();
+    const resolved = await resolveHostId().catch(() => null);
+    if (!disposed && resolved !== null) publishSoon();
+  });
+  detach(async () => {
+    const available = await collector.isXcodeAvailable(detachRuns.signal);
     if (disposed) return;
     if (!available) publishSoon();
   });
@@ -625,18 +684,21 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     launcher,
     machineName,
     onShimStateKnown,
-    confirmHostAction: async (threadId, consent) => {
+    confirmHostAction: async (threadId, consent, signal) => {
       try {
-        const result = await bb.ui.requestInput({
-          threadId,
-          rendererId: "server-confirm",
-          title: consent.title,
-          payload: {
-            facts: consent.facts,
-            confirmLabel: consent.confirmLabel,
+        const result = await bb.ui.requestInput(
+          {
+            threadId,
+            rendererId: "server-confirm",
+            title: consent.title,
+            payload: {
+              facts: consent.facts,
+              confirmLabel: consent.confirmLabel,
+            },
+            timeoutMs: 120_000,
           },
-          timeoutMs: 120_000,
-        });
+          signal ? { signal } : undefined,
+        );
         return result.outcome === "submitted" && result.value === true;
       } catch {
         return false;
@@ -660,7 +722,20 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       rescan: runRescan,
       publishSoon,
       detach: (work) => detach(work),
+      refreshSimulators: () => {
+        detach(async () => {
+          if (
+            await collector.refreshSimulators(Date.now(), {
+              busy: true,
+              signal: detachRuns.signal,
+            })
+          ) {
+            publishSoon();
+          }
+        });
+      },
       showThreadActivity: () => current.showThreadActivity,
+      serverHostIdSync: () => serverHostId,
     }),
   );
 
@@ -677,14 +752,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    * plugin is for — a Mac with no simulator runtimes, or a `serve-sim` addon
    * that will not load, must not stop builds from being tracked.
    */
-  let simulatorCli: SimulatorCliRun | null = null;
+  const simCli: { commands: Record<string, PluginCliCommand> | null } = { commands: null };
   let simulatorInstructions: string | null = null;
   try {
     await installSimulators(bb, {
       db,
       settings,
-      mountCli: (run) => {
-        simulatorCli = run;
+      mountCli: (_run, commands) => {
+        simCli.commands = commands ?? null;
       },
       contributeInstructions: (text) => {
         simulatorInstructions = text;
@@ -707,7 +782,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           startedAt: run.startedAt,
           threadId: run.threadId,
           projectId: run.projectId,
+          hostId: run.hostId,
         })),
+      hostClient,
     });
   } catch (error) {
     log.warn(`simulators unavailable: ${String(error)}`);
@@ -717,95 +794,54 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   bb.background.service("probe", {
     async start(signal) {
-      await collector.isXcodeAvailable().catch(() => false);
-      await collector.fullScan(Date.now(), signal).catch((error: unknown) => {
+      const loopSignal = AbortSignal.any([signal, detachRuns.signal]);
+      await collector.isXcodeAvailable(loopSignal).catch(() => false);
+      await collector.fullScan(Date.now(), loopSignal).catch((error: unknown) => {
         log.warn(`initial scan failed: ${String(error)}`);
       });
-      if (signal.aborted) return;
+      if (loopSignal.aborted) return;
       publishSoon();
 
-      let sinceSweep = 0;
+      const cadence = new ProbeCadence();
+      let lastDiscoverAt = Date.now();
       // The moment a run leaves `running`, sweep soon after: the log store and
       // shim bundle land within a couple of seconds of process exit.
-      let pendingVerdicts = false;
+      const state = { sinceSweep: 0, pendingVerdicts: false };
 
-      let failures = 0;
-      let backedOff = false;
-      while (!signal.aborted) {
-        const tickStartedAt = Date.now();
-        try {
-          const changed = await collector.probeTick(Date.now(), signal);
-          // A sweep can run for a minute; without these re-checks a reload
-          // mid-sweep lets the publish below fire on a disposed handle.
-          if (signal.aborted) break;
-          if (changed) publishSoon();
-
-          const open = engine.hasOpenRuns();
-          sinceSweep += current.scanIntervalMs;
-          const due = pendingVerdicts
-            ? sinceSweep >= 4_000
-            : sinceSweep >= 30_000;
-          if (due) {
-            sinceSweep = 0;
-            const swept = await collector.fullScan(Date.now(), signal);
-            if (signal.aborted) break;
-            if (swept) publishSoon();
-            pendingVerdicts = engine.hasOpenRuns();
-          } else if (open) {
-            pendingVerdicts = true;
-          }
-          // Opportunistic retention: the 04:23 cron only fires if bb happens
-          // to be awake then, which on this machine it never was — the db held
-          // fourteen MONTHS of runs against a 30-day retention setting. The
-          // probe loop is already background work, so piggyback on it.
-          if (Date.now() - lastPruneAt > OPPORTUNISTIC_PRUNE_MS) {
-            lastPruneAt = Date.now();
-            detach(runPrune, (error) =>
-              log.warn(`opportunistic prune failed: ${String(error)}`),
-            );
-          }
-          failures = 0;
-        } catch (error: unknown) {
-          failures = Math.min(failures + 1, 5);
-          log.warn(`probe tick failed: ${String(error)}`);
-        }
-        /**
-         * Sleep proportionally to what the tick just cost.
-         *
-         * The old rule backed off only on thrown errors, so a tick that
-         * SUCCEEDED slowly reset the counter and slept the flat 2s interval.
-         * On a machine at load average 795 — four parallel snapshot suites and
-         * a pile of orphaned simulator runtimes — a single `ps -A` took tens
-         * of seconds, so the probe ran a ~100% duty cycle against a host that
-         * could least afford it, and its own handlers were measured at 38.3s.
-         * The plugin then goes `degraded`, which deactivates its frontend and
-         * makes the activity row vanish: starved by the very builds it exists
-         * to report on.
-         *
-         * Holding the probe to a fixed share of wall-clock makes it
-         * self-limiting — the busier the machine, the quieter the plugin gets,
-         * with no threshold to tune and no health check to get wrong.
-         */
-        const elapsed = Date.now() - tickStartedAt;
-        const cooldown =
-          failures > 0
-            ? Math.min(current.scanIntervalMs * 2 ** failures, PROBE_MAX_SLEEP_MS)
-            : Math.min(
-                Math.max(current.scanIntervalMs, elapsed * PROBE_DUTY_FACTOR),
-                PROBE_MAX_SLEEP_MS,
-              );
-        if (cooldown > current.scanIntervalMs && failures === 0) {
-          if (!backedOff) {
-            backedOff = true;
-            log.info(
-              `probe tick took ${elapsed}ms; backing off to ${cooldown}ms while the host is loaded`,
-            );
-          }
-        } else if (backedOff && failures === 0) {
-          backedOff = false;
-          log.info("probe tick back to normal cadence");
-        }
-        await sleep(cooldown, signal);
+      while (!loopSignal.aborted) {
+        const result = await runProbeIteration(
+          {
+            cadence,
+            scanIntervalMs: current.scanIntervalMs,
+            probeTick: (now, iterSignal) => collector.probeTick(now, iterSignal),
+            sweep: async (now, iterSignal) => {
+              const needsDiscover = now - lastDiscoverAt >= DISCOVER_EVERY_MS;
+              const swept = needsDiscover
+                ? await collector.fullScan(now, iterSignal)
+                : await collector.sweepOnly(now, iterSignal);
+              if (needsDiscover && !iterSignal.aborted) lastDiscoverAt = now;
+              return swept;
+            },
+            hasOpenRuns: () => engine.hasOpenRuns(),
+            publishSoon,
+            maybePrune: () => {
+              // Opportunistic retention: the 04:23 cron only fires if bb
+              // happens to be awake then, which on this machine it never was.
+              // The probe loop is already background work, so piggyback on it.
+              if (Date.now() - lastPruneAt > OPPORTUNISTIC_PRUNE_MS) {
+                lastPruneAt = Date.now();
+                detach(runPrune, (error) =>
+                  log.warn(`opportunistic prune failed: ${String(error)}`),
+                );
+              }
+            },
+            log,
+          },
+          state,
+          loopSignal,
+        );
+        if (result.aborted || loopSignal.aborted) break;
+        await sleep(result.cooldownMs, loopSignal);
       }
     },
   });
@@ -837,6 +873,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
    */
   bb.background.service("remote-watch", {
     async start(signal) {
+      remoteWatchSignal = signal;
       try {
         while (!signal.aborted) {
           try {
@@ -851,6 +888,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           await sleep(REMOTE_WATCH_RECONCILE_MS, signal);
         }
       } finally {
+        remoteWatchSignal = null;
         await remoteWatch.stop();
       }
     },
@@ -868,6 +906,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     if (disposed) return;
     const now = Date.now();
     lastPruneAt = now;
+    const activeBundles = new Set(
+      store
+        .listUnresolved()
+        .map((run) => run.bundlePath)
+        .filter((bundle): bundle is string => bundle !== null),
+    );
     const bundles = await pruneShimBundles(
       dataDir,
       {
@@ -875,14 +919,19 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         maxTotalBytes: current.bundleBudgetBytes,
       },
       now,
+      activeBundles,
     );
     if (disposed) return;
     const cutoff = now - current.retentionDays * 86_400_000;
+    const noiseCutoff =
+      now - Math.min(current.retentionDays, NOISE_RETENTION_DAYS) * 86_400_000;
     const removed = store.prune(cutoff);
+    const noiseRemoved = store.pruneNoiseRuns(noiseCutoff);
     const orphans = store.pruneOrphans();
     // Roots were never pruned (stale ones make every sweep slower forever),
-    // and the WAL was never checkpointed — the visible "4.8MB db" was 82% WAL.
+    // and the WAL was never checkpointed (the visible "4.8MB db" was 82% WAL).
     store.pruneRoots(cutoff);
+    store.incrementalVacuum(200);
     store.checkpoint();
     await bb.storage.kv.set("last-prune-at", now);
     if (bundles.removed > 0) {
@@ -890,12 +939,14 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         `pruned ${bundles.removed} result bundle(s), freeing ${formatBytes(bundles.bytesFreed)} (${formatBytes(bundles.bytesRetained)} retained)`,
       );
     }
-    if (removed > 0 || orphans > 0) {
+    if (removed > 0 || noiseRemoved > 0 || orphans > 0) {
       log.info(
-        `pruned ${removed} run(s) and ${orphans} orphaned row(s) past retention`,
+        `pruned ${removed} run(s), ${noiseRemoved} noise run(s) and ${orphans} orphaned row(s) past retention`,
       );
     }
-    if (removed > 0 || orphans > 0 || bundles.removed > 0) publishSoon();
+    if (removed > 0 || noiseRemoved > 0 || orphans > 0 || bundles.removed > 0) {
+      publishSoon();
+    }
     // The same bundle policy on every Mac a build ran on; each holds its own.
     // Last, so a Mac that is slow to answer never holds up this machine's.
     const remoteBuilds = await remote.prune({
@@ -908,6 +959,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   };
 
   bb.background.schedule("prune", "23 4 * * *", () => {
+    if (disposed) return;
     // Detached like discover: pruning a large backlog plus a WAL checkpoint
     // is real work, and schedule callbacks are measured as handlers.
     detach(runPrune, (error) => log.warn(`scheduled prune failed: ${String(error)}`));
@@ -915,27 +967,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   // ------------------------------------------------------------------- CLI
 
-  bb.cli.register({
-    name: "xcode",
-    summary: "Track Xcode builds and tests, and drive the simulators they run on",
-    commands: [...CLI_COMMANDS, ...SIMULATOR_CLI_COMMANDS],
-    run: (argv, ctx) => {
-      // `bb xcode sim <verb>` — one `cli.register` per plugin, so the
-      // simulator verbs hang off this dispatch rather than owning `bb sims`.
-      // They keep their own argv from the verb onwards, so every parser in
-      // `src/sim/cli.ts` is untouched by living one level deeper.
-      if (argv[0] === "sim" || argv[0] === "sims") {
-        if (simulatorCli === null) {
-          return {
-            exitCode: 1,
-            stderr: "Simulators are not available on this server.\n",
-          };
-        }
-        return simulatorCli(argv.slice(1), ctx);
-      }
-      return cli.dispatch([...argv], ctx);
-    },
-  });
+  bb.cli.register(buildMergedCli(cli.commands, simCli.commands));
 
   // ----------------------------------------------------------- agent tools
 
@@ -969,11 +1001,20 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.agents.registerTool(tools.lastFailure);
   bb.agents.registerTool(tools.build);
 
+  // Periodic non-blocking WAL checkpoint so the WAL stays small between the
+  // 6-hour prune runs without adding latency to probe ticks or RPC handlers.
+  // Started here, right beside `onDispose`, after every startup await has
+  // settled so an early startup error cannot leak the timer.
+  const walCheckpointTimer = setInterval(() => {
+    if (!disposed) store.checkpointPassive();
+  }, WAL_CHECKPOINT_INTERVAL_MS);
+  walCheckpointTimer.unref?.();
+
   bb.onDispose(() => {
     // Order matters: flip the flag before detaching, so anything the tail
     // loop has already queued finds `disposed` true when it lands.
     log.debug("xcode tracker disposed");
-    unsubscribeThreadChanges();
+    for (const unsubscribe of unsubscribeRealtime) unsubscribe();
     for (const unsubscribe of unsubscribeHost) unsubscribe();
     disposed = true;
     // Releases anyone waiting on a remote build. The builds themselves keep
@@ -983,6 +1024,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       clearTimeout(publishTimer);
       publishTimer = null;
     }
+    clearInterval(walCheckpointTimer);
     detachRuns.abort();
   });
 }

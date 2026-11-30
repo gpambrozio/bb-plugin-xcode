@@ -21,6 +21,7 @@ import {
   isStreamRoute,
   isWebSocketAllowed,
   MAX_SCRUBBED_JSON_BYTES,
+  MAX_SNAPSHOT_RESPONSES,
   scrubExecToken,
   SECRET_HEADER,
   secretMatches,
@@ -65,7 +66,11 @@ async function start(
     write: (b: unknown) => boolean;
     end: (b?: unknown) => void;
   }, req: { url?: string; headers: Record<string, string | string[] | undefined> }) => void,
-  options: { internalKey?: string; upstreamHeadersTimeoutMs?: number } = {},
+  options: {
+    internalKey?: string;
+    upstreamHeadersTimeoutMs?: number;
+    snapshotJpeg?: (udid: string) => Promise<Buffer | null>;
+  } = {},
 ): Promise<Harness> {
   const reached: string[] = [];
   const middleware = ((
@@ -98,7 +103,11 @@ async function start(
     master: string,
     onError: (error: unknown) => void,
     key: string | null,
-    rawOptions: { internalKey?: string; upstreamHeadersTimeoutMs?: number },
+    rawOptions: {
+      internalKey?: string;
+      upstreamHeadersTimeoutMs?: number;
+      snapshotJpeg?: (udid: string) => Promise<Buffer | null>;
+    },
   ) => import("node:http").Server;
   const server = create(middleware, secret, () => {}, streamToken, options);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -217,6 +226,43 @@ describe("the allow list", () => {
     expect(harness.reached).toEqual([]);
   });
 
+  it("keeps snapshot.jpg master-header-only, normalizes UDID case, and bypasses middleware", async () => {
+    const streamKey = "v".repeat(43);
+    const seenUdids: string[] = [];
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+    const harness = await start(SECRET, streamKey, undefined, {
+      snapshotJpeg: async (udid) => {
+        seenUdids.push(udid);
+        return jpeg;
+      },
+    });
+    const capability = deriveStreamCapability(streamKey, UDID);
+    const lowerUdid = UDID.toLowerCase();
+
+    expect((await fetch(`${harness.base}/helper/${lowerUdid}/snapshot.jpg`)).status).toBe(401);
+    expect((await fetch(`${harness.base}/helper/${UDID}/snapshot.jpg?k=${capability}`)).status).toBe(401);
+
+    const ok = await fetch(`${harness.base}/helper/${lowerUdid}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("image/jpeg");
+    expect(Buffer.from(await ok.arrayBuffer())).toEqual(jpeg);
+    expect(seenUdids).toEqual([UDID.toUpperCase()]);
+    expect(harness.reached).toEqual([]);
+  });
+
+  it("returns 503 for snapshot.jpg when native capture is unavailable", async () => {
+    const harness = await start(SECRET, null, undefined, {
+      snapshotJpeg: async () => null,
+    });
+    const res = await fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(res.status).toBe(503);
+    expect(harness.reached).toEqual([]);
+  });
+
   it("refuses a helper path whose UDID is not a UDID", () => {
     expect(isAllowed("GET", `/helper/${UDID}/config`)).toBe(true);
     expect(isAllowed("GET", "/helper/../../etc/passwd/config")).toBe(false);
@@ -311,7 +357,7 @@ describe("the allow list", () => {
     );
     const outcome = await Promise.race([
       request,
-      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 100)),
+      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 1_000)),
     ]);
     controller.abort();
     await request;
@@ -620,5 +666,212 @@ describe("the stream capability", () => {
     expect(isStreamRoute(`/helper/${UDID}/stream.mjpeg/../ws`)).toBe(false);
     expect(isStreamRoute(`/helper/${UDID}/streamXmjpeg`)).toBe(false);
     expect(isStreamRoute("/exec")).toBe(false);
+  });
+
+  it("does not mutate caller header objects when scrubbing JSON responses", async () => {
+    const sharedHeaders = {
+      "Content-Type": "application/json",
+      "Content-Length": "42",
+    };
+    const harness = await start(SECRET, null, (res) => {
+      res.writeHead(200, sharedHeaders);
+      res.end('{"execToken":"secret"}');
+    });
+    const response = await fetch(`${harness.base}/helper/${UDID}/health`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('{"execToken":"[redacted]"}');
+    expect(sharedHeaders["Content-Length"]).toBe("42");
+  });
+
+  it("caps concurrent snapshot.jpg captures independently and recovers when slots free", async () => {
+    const resolvers: Array<() => void> = [];
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const harness = await start(SECRET, null, undefined, {
+      snapshotJpeg: () =>
+        new Promise<Buffer>((resolve) => {
+          resolvers.push(() => resolve(jpeg));
+        }),
+    });
+
+    const inFlight = Array.from({ length: MAX_SNAPSHOT_RESPONSES }, () =>
+      fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+        headers: { [SECRET_HEADER]: SECRET },
+      }),
+    );
+    while (resolvers.length < MAX_SNAPSHOT_RESPONSES) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    const overflow = await fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(overflow.status).toBe(503);
+
+    for (const release of resolvers.splice(0)) release();
+    const settled = await Promise.all(inFlight);
+    expect(settled.map((r) => r.status)).toEqual(Array(MAX_SNAPSHOT_RESPONSES).fill(200));
+
+    const nextReq = fetch(`${harness.base}/helper/${UDID}/snapshot.jpg`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    while (resolvers.length < 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    resolvers.splice(0).forEach((release) => release());
+    expect((await nextReq).status).toBe(200);
+  });
+
+  it("keeps recording routes master-header-only and streams MP4 unbuffered", async () => {
+    const streamKey = "v".repeat(43);
+    const capability = deriveStreamCapability(streamKey, UDID);
+    const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    const harness = await start(SECRET, streamKey, (res, req) => {
+      if (req.url?.includes("/recording/stop")) {
+        res.writeHead(200, {
+          "Content-Type": "video/mp4",
+          "Content-Length": String(mp4Bytes.byteLength),
+          "Content-Disposition": 'attachment; filename="clip.mp4"',
+        });
+        res.end(mp4Bytes);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ recording: true, startedAt: "2026-01-01T00:00:00.000Z", token: "tok1" }));
+    });
+
+    // Unauthenticated and stream-capability attempts are rejected with 401.
+    expect((await fetch(`${harness.base}/helper/${UDID}/recording`)).status).toBe(401);
+    expect((await fetch(`${harness.base}/helper/${UDID}/recording?k=${capability}`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/start?k=${capability}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/stop?k=${capability}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(401);
+
+    // Wrong HTTP methods return 404.
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/start`, {
+          method: "GET",
+          headers: { [SECRET_HEADER]: SECRET },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await fetch(`${harness.base}/helper/${UDID}/recording/stop`, {
+          method: "GET",
+          headers: { [SECRET_HEADER]: SECRET },
+        })
+      ).status,
+    ).toBe(404);
+
+    // Master secret reaches all three recording routes and streams MP4 bytes verbatim.
+    const statusRes = await fetch(`${harness.base}/helper/${UDID}/recording`, {
+      headers: { [SECRET_HEADER]: SECRET },
+    });
+    expect(statusRes.status).toBe(200);
+
+    const startRes = await fetch(`${harness.base}/helper/${UDID}/recording/start?codec=h264&fps=60`, {
+      method: "POST",
+      headers: { [SECRET_HEADER]: SECRET, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(startRes.status).toBe(200);
+    expect(await startRes.json()).toMatchObject({ recording: true, token: "tok1" });
+
+    const stopRes = await fetch(`${harness.base}/helper/${UDID}/recording/stop?token=tok1`, {
+      method: "POST",
+      headers: { [SECRET_HEADER]: SECRET, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(stopRes.status).toBe(200);
+    expect(stopRes.headers.get("content-type")).toBe("video/mp4");
+    expect(Buffer.from(await stopRes.arrayBuffer())).toEqual(mp4Bytes);
+  });
+});
+
+describe("loopback CORS for direct pixel streams", () => {
+  it("grants Access-Control-Allow-Origin only to strict http loopback origins on authorized pixel streams", async () => {
+    const streamKey = "k".repeat(43);
+    const capability = deriveStreamCapability(streamKey, UDID);
+    const harness = await start(SECRET, streamKey, (res, req) => {
+      if (req.url?.includes("/stream.avcc")) {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.write(v1Frame(1, AVCC_DESCRIPTION));
+        return;
+      }
+      if (req.url?.includes("/stream.mjpeg")) {
+        res.writeHead(200, { "Content-Type": "multipart/x-mixed-replace; boundary=frame" });
+        res.end("--frame\r\nContent-Type: image/jpeg\r\n\r\n\xff\xd8\xff\xd9\r\n");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    // Authorized loopback origin on stream.avcc and stream.mjpeg gets exact origin + Vary.
+    for (const origin of ["http://127.0.0.1:38886", "http://localhost:38886", "http://[::1]:38886"]) {
+      const avcc = await fetch(`${harness.base}/helper/${UDID}/stream.avcc?k=${capability}`, {
+        headers: { Origin: origin },
+      });
+      expect(avcc.status).toBe(200);
+      expect(avcc.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(avcc.headers.get("vary")).toBe("Origin");
+      await avcc.body?.cancel();
+
+      const mjpeg = await fetch(`${harness.base}/helper/${UDID}/stream.mjpeg?k=${capability}`, {
+        headers: { Origin: origin },
+      });
+      expect(mjpeg.status).toBe(200);
+      expect(mjpeg.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(mjpeg.headers.get("vary")).toBe("Origin");
+      await mjpeg.body?.cancel();
+    }
+
+    // Remote or HTTPS origins never receive CORS headers, even with a valid capability.
+    for (const origin of [
+      "https://127.0.0.1:38886",
+      "https://evil.example",
+      "http://evil.example:38886",
+      "http://127.0.0.1.evil.example:38886",
+      "null",
+    ]) {
+      const res = await fetch(`${harness.base}/helper/${UDID}/stream.mjpeg?k=${capability}`, {
+        headers: { Origin: origin },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      await res.body?.cancel();
+    }
+
+    // Unauthenticated pixel requests never receive CORS headers.
+    const unauth = await fetch(`${harness.base}/helper/${UDID}/stream.avcc`, {
+      headers: { Origin: "http://127.0.0.1:38886" },
+    });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Non-pixel routes never receive CORS headers even with the master secret.
+    const ax = await fetch(`${harness.base}/helper/${UDID}/ax`, {
+      headers: { [SECRET_HEADER]: SECRET, Origin: "http://127.0.0.1:38886" },
+    });
+    expect(ax.status).toBe(200);
+    expect(ax.headers.get("access-control-allow-origin")).toBeNull();
   });
 });

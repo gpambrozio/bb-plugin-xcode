@@ -38,7 +38,7 @@ import type { ExperimentalHostClient } from "@get-bb/plugin-sdk";
 
 import type { Engine } from "./engine";
 import { RANK, type Run } from "./model";
-import { parseXcodebuildArgs } from "./proc";
+import { parseXcodebuildArgv } from "./proc";
 import type { ThreadScope } from "./scopes";
 import { HOST_BUILD_RUN_PREFIX, type Store } from "./store";
 import type { WrappedOutcome } from "./wrapped";
@@ -179,7 +179,7 @@ export class RemoteBuilds {
     const buildId = mintBuildId(this.now());
     const runId = runIdFor(buildId);
     const commandLine = request.argv.join(" ");
-    const attribution = parseXcodebuildArgs(commandLine);
+    const attribution = parseXcodebuildArgv(request.argv);
     const run: Run = {
       id: runId,
       status: "running",
@@ -347,12 +347,9 @@ export class RemoteBuilds {
 
   // ----------------------------------------------------------- reconcile
 
-  /** Is there anything for `reconcile` to do? One cheap query each. */
+  /** Is there anything for `reconcile` to do? Cheap `LIMIT 1` checks. */
   hasWork(): boolean {
-    return (
-      this.deps.store.listRemoteRunsAwaitingHost().length > 0 ||
-      this.deps.store.listUnscannedRemoteBundles(1).length > 0
-    );
+    return this.deps.store.hasRemoteWork();
   }
 
   /**
@@ -633,7 +630,7 @@ export class RemoteBuilds {
    * rather than hanging on a plugin that no longer exists.
    */
   dispose(): void {
-    for (const runId of [...this.waiters.keys()]) {
+    for (const runId of this.waiters.keys()) {
       this.release(runId, {
         exitCode: null,
         signal: null,
@@ -650,6 +647,7 @@ export class RemoteBuilds {
   private publishProgress(run: Run, progress: BuildProgress): void {
     this.deps.publishLive({
       at: this.now(),
+      kind: "live-progress",
       live: {
         runId: run.id,
         section: progress.section,

@@ -101,7 +101,6 @@ const XcodeActivityBannerLoaded = memo(function XcodeActivityBannerLoaded({
   // below because hooks must run unconditionally.
   const hidden = data != null && data.showActivity === false;
   const live = hidden ? [] : liveRuns(data?.run ?? null, data?.active ?? []);
-  useLiveTick(live.length > 0);
 
   const dismiss = useCallback(
     (runId: string) => {
@@ -114,13 +113,14 @@ const XcodeActivityBannerLoaded = memo(function XcodeActivityBannerLoaded({
   // once everything goes quiet does it fall back to the last result — so the
   // answer to "how did that go" outlives the build, without the card growing
   // a history section during a busy stretch.
-  const settled = data?.lastSettled ?? null;
+  const settled = hidden ? null : (data?.lastSettled ?? null);
   const runs =
     live.length > 0
       ? live
       : settled && !isNoiseRun(settled) && !isEphemeralRun(settled)
         ? [settled]
         : [];
+  useLiveTick(live.length > 0, !hidden && runs.length > 0);
 
   // Nothing to report renders nothing at all — frame included, so the stack
   // closes up rather than keeping an empty card above the composer. A hidden
@@ -139,8 +139,15 @@ const XcodeActivityBannerLoaded = memo(function XcodeActivityBannerLoaded({
     >
       {shown.map((run, index) => (
         // A hairline between rows, never above the first — the card's own
-        // border already closes that edge.
-        <div key={run.id} className={cn(index > 0 && "border-t border-border/60")}>
+        // border already closes that edge. Each row carries its own status
+        // class so one failing row does not tint every passing sibling red.
+        <div
+          key={run.id}
+          className={cn(
+            statusClass(run.status),
+            index > 0 && "border-t border-border/60",
+          )}
+        >
           <XcodeActivityRow
             run={run}
             onDismiss={showingSettled ? () => dismiss(run.id) : undefined}
@@ -177,6 +184,7 @@ function RunDetailForRun({ threadId, run }: { threadId: string; run: RunDto }) {
       findings={data?.findings ?? []}
       failedTests={data?.failedTests ?? []}
       recordedSnapshots={data?.recordedSnapshots ?? 0}
+      fileHostId={data?.fileHostId ?? null}
     />
   );
 }

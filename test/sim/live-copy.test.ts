@@ -40,6 +40,7 @@ function devices(over: Partial<DeviceList> = {}): DeviceList {
     installedPlatforms: ["iOS", "iPadOS"],
     machine: null,
     otherMachines: [],
+    remoteMachines: [],
     error: null,
     ...over,
   };
@@ -166,7 +167,7 @@ describe("the capture host restarting", () => {
   it("escalates on the second crash inside a minute", () => {
     const veil = liveVeil(state({ kind: "host-restarted", device: IPHONE, crashes: 2 }), devices());
     expect(veil.sentence).toBe("The capture process has crashed twice.");
-    expect(veil.detail).toBe("`bb plugin logs xcode-simulators` has the reason.");
+    expect(veil.detail).toBe("`bb plugin logs xcode` has the reason.");
     expect(veil.tone).toBe("dead");
   });
 });

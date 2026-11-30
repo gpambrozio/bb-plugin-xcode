@@ -6,13 +6,24 @@
  * is thin: the work belongs to the store, the collector and `wrapped.ts`.
  */
 
-import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "@get-bb/plugin-sdk";
+import {
+  cliCommand,
+  defineCli,
+  PLUGIN_CLI_OUTPUT_MAX_BYTES,
+  type PluginCliCommand,
+  type PluginCliContext,
+} from "@get-bb/plugin-sdk";
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 
 import type { Collector } from "./collector";
 import { destinationLabel } from "./destination";
 import { formatDuration } from "./duration";
+import {
+  readProcessIdentity,
+  START_TIME_TOLERANCE_MS,
+  type ReadIdentity,
+} from "./host/identity";
 import type { BuildLauncher } from "./launcher";
 import { durationMs, type Run } from "./model";
 import { describeRun, type PresentOptions } from "./present";
@@ -59,7 +70,10 @@ export interface CliDeps {
   confirmHostAction(
     threadId: string,
     consent: { title: string; facts: string[]; confirmLabel: string },
+    signal?: AbortSignal,
   ): Promise<boolean>;
+  /** Process identity reader for local `stop`; defaults to `/bin/ps`. */
+  readIdentity?: ReadIdentity;
 }
 
 /**
@@ -132,10 +146,19 @@ export function createCli(deps: CliDeps) {
     // a symlinked `~/Git`) never matched its own builds. A path that does not
     // exist on this machine (a checkout on another host) keeps its resolved
     // form, exactly as before.
-    const cwd = await physicalPath(ctx.cwd);
-    const root = await physicalPath(scope.path);
-    return pathIsUnder(cwd, root) ? scope : null;
+    const resolved = await resolveScopePair(ctx.cwd, scope.path, scope.hostId !== null);
+    if (resolved === null) return null;
+    return pathIsUnder(resolved.cwd, resolved.root) ? scope : null;
   };
+
+  const confirm = (
+    threadId: string,
+    consent: { title: string; facts: string[]; confirmLabel: string },
+    signal?: AbortSignal,
+  ): Promise<boolean> =>
+    signal === undefined
+      ? deps.confirmHostAction(threadId, consent)
+      : deps.confirmHostAction(threadId, consent, signal);
 
   const mayReadRun = (run: Run | null, scope: InvocationScope): run is Run =>
     run !== null &&
@@ -211,12 +234,11 @@ export function createCli(deps: CliDeps) {
     return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
   }
 
-  async function run(args: string[], ctx: CliContext): Promise<CliResult> {
-    const wait = args.includes("--wait");
-    const separator = args.indexOf("--");
-    const commandArgs = separator === -1
-      ? args.filter((arg) => arg !== "--wait")
-      : args.slice(separator + 1);
+  async function run(
+    input: { wait: boolean; commandArgs: readonly string[] },
+    ctx: CliContext,
+  ): Promise<CliResult> {
+    const { wait, commandArgs } = input;
     if (commandArgs.length === 0) {
       return {
         exitCode: 1,
@@ -261,17 +283,21 @@ export function createCli(deps: CliDeps) {
         ...(ctx.cwd !== undefined ? { cwd: ctx.cwd } : {}),
       });
       const machine = target.machineName;
-      const approved = await deps.confirmHostAction(ctx.threadId, {
-        title: machine ? `Run xcodebuild on ${machine}?` : "Run xcodebuild on the host?",
-        facts: [
-          ...(machine ? [`Machine: ${machine}`] : []),
-          `Checkout: ${root}`,
-          `Command: ${argv.join(" ").slice(0, 500)}`,
-          `Xcode projects can run build phases, package plugins, compiler plugins, and tests as your user on ${machine ?? "the host"}.`,
-        ],
-        confirmLabel: "Run xcodebuild",
-      });
-      if (!approved) {
+      const approved = await confirm(
+        ctx.threadId,
+        {
+          title: machine ? `Run xcodebuild on ${machine}?` : "Run xcodebuild on the host?",
+          facts: [
+            ...(machine ? [`Machine: ${machine}`] : []),
+            `Checkout: ${root}`,
+            `Command: ${argv.join(" ").slice(0, 500)}`,
+            `Xcode projects can run build phases, package plugins, compiler plugins, and tests as your user on ${machine ?? "the host"}.`,
+          ],
+          confirmLabel: "Run xcodebuild",
+        },
+        ctx.signal,
+      );
+      if (!approved || ctx.signal?.aborted) {
         return {
           exitCode: 1,
           stderr: "The host xcodebuild run was not confirmed.\n",
@@ -311,11 +337,7 @@ export function createCli(deps: CliDeps) {
 
     // Waiting never owns the build: if this request disconnects, or the wait
     // runs long, the build carries on and only the watching stops.
-    await Promise.race([
-      started.completed,
-      abortPromise(ctx.signal),
-      sleep(MAX_WAIT_MS),
-    ]);
+    await raceWait(started.completed, MAX_WAIT_MS, ctx.signal);
     const settled = await waitForVerdict(
       deps.store,
       // A build on another Mac is found by its run id: its bundle path names
@@ -341,8 +363,11 @@ export function createCli(deps: CliDeps) {
     };
   }
 
-  async function waitFor(args: string[], ctx: CliContext): Promise<CliResult> {
-    const id = args.find((arg) => !arg.startsWith("--"));
+  async function waitFor(
+    input: { id: string | undefined; timeoutSec: number | undefined },
+    ctx: CliContext,
+  ): Promise<CliResult> {
+    const { id, timeoutSec } = input;
     if (!id) {
       return {
         exitCode: 1,
@@ -353,10 +378,10 @@ export function createCli(deps: CliDeps) {
     if (!mayReadRun(deps.store.getRun(id), scope)) {
       return { exitCode: 1, stderr: `No run with id '${id}'.\n` };
     }
-    const seconds = Number(flag(args, "timeout"));
-    const timeoutMs = Number.isFinite(seconds) && seconds > 0
-      ? Math.min(seconds * 1000, MAX_WAIT_MS)
-      : MAX_WAIT_MS;
+    const timeoutMs =
+      timeoutSec !== undefined && Number.isFinite(timeoutSec) && timeoutSec > 0
+        ? Math.min(timeoutSec * 1000, MAX_WAIT_MS)
+        : MAX_WAIT_MS;
 
     const settled = await waitForVerdict(
       deps.store,
@@ -408,13 +433,19 @@ export function createCli(deps: CliDeps) {
      * pid to something else entirely. Checking the live snapshot first means
      * the worst case is refusing to stop a build, not SIGTERMing a stranger.
      */
-    const alive = deps.collector
+    const liveActivity = deps.collector
       .getLastActivities()
-      .some((activity) => activity.pid === target.pid);
-    if (!alive) {
+      .find((activity) => activity.pid === target.pid);
+    if (!liveActivity) {
       return {
         exitCode: 1,
         stderr: `Run ${id} claims pid ${target.pid}, but no such Xcode process is running.\n`,
+      };
+    }
+    if (liveActivity.isDaemon) {
+      return {
+        exitCode: 1,
+        stderr: `Run ${id} is running inside Xcode's shared build service; stop it from Xcode instead.\n`,
       };
     }
     if (ctx.threadId === undefined) {
@@ -424,17 +455,46 @@ export function createCli(deps: CliDeps) {
           "Stopping a host build requires a bb thread so a person can confirm it.\n",
       };
     }
-    const approved = await deps.confirmHostAction(ctx.threadId, {
-      title: "Stop this host Xcode build?",
-      facts: [
-        `Run: ${target.id}`,
-        `Process: ${target.pid}`,
-        `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
-      ],
-      confirmLabel: "Stop build",
-    });
-    if (!approved) {
+    const approved = await confirm(
+      ctx.threadId,
+      {
+        title: "Stop this host Xcode build?",
+        facts: [
+          `Run: ${target.id}`,
+          `Process: ${target.pid}`,
+          `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
+        ],
+        confirmLabel: "Stop build",
+      },
+      ctx.signal,
+    );
+    if (!approved || ctx.signal?.aborted) {
       return { exitCode: 1, stderr: `Stopping ${id} was not confirmed.\n` };
+    }
+    // Re-verify process identity after confirmation so a pid recycled during
+    // the prompt window is never signalled.
+    const readIdentity = deps.readIdentity ?? readProcessIdentity;
+    let identity;
+    try {
+      identity = await readIdentity(target.pid);
+    } catch {
+      return {
+        exitCode: 1,
+        stderr: `Could not verify process ${target.pid} before stopping it.\n`,
+      };
+    }
+    const expectedStart = liveActivity.startedAt ?? target.startedAt;
+    if (
+      identity === null ||
+      identity.command === null ||
+      identity.startedAt === null ||
+      !/\bxcodebuild\b/.test(identity.command) ||
+      Math.abs(identity.startedAt - expectedStart) > START_TIME_TOLERANCE_MS
+    ) {
+      return {
+        exitCode: 1,
+        stderr: `Process ${target.pid} is no longer the same xcodebuild process, so it was not signalled.\n`,
+      };
     }
     try {
       process.kill(target.pid, "SIGTERM");
@@ -458,17 +518,21 @@ export function createCli(deps: CliDeps) {
       };
     }
     const machine = deps.machineName(target.hostId!) ?? target.hostId!;
-    const approved = await deps.confirmHostAction(ctx.threadId, {
-      title: `Stop this Xcode build on ${machine}?`,
-      facts: [
-        `Run: ${target.id}`,
-        `Machine: ${machine}`,
-        `Process: ${target.pid}`,
-        `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
-      ],
-      confirmLabel: "Stop build",
-    });
-    if (!approved) {
+    const approved = await confirm(
+      ctx.threadId,
+      {
+        title: `Stop this Xcode build on ${machine}?`,
+        facts: [
+          `Run: ${target.id}`,
+          `Machine: ${machine}`,
+          `Process: ${target.pid}`,
+          `Checkout: ${target.cwd ?? target.container ?? target.root ?? "unknown"}`,
+        ],
+        confirmLabel: "Stop build",
+      },
+      ctx.signal,
+    );
+    if (!approved || ctx.signal?.aborted) {
       return { exitCode: 1, stderr: `Stopping ${target.id} was not confirmed.\n` };
     }
     const result = await deps.launcher.stopRemote(target);
@@ -525,154 +589,321 @@ export function createCli(deps: CliDeps) {
     }
   }
 
-  return {
-    show,
-    async dispatch(argv: string[], ctx: CliContext): Promise<CliResult> {
-      const [command = "status", ...rest] = argv;
+  const statusCmd = cliCommand({
+    summary: "What Xcode is doing right now",
+    async run(_input, ctx: PluginCliContext): Promise<CliResult> {
       deps.refreshProjectNames();
+      const scope = await scopeForInvocation(ctx);
+      const open = deps.store
+        .listUnresolved()
+        .filter((entry) => mayReadRun(entry, scope));
+      if (open.length === 0) {
+        const last = scope === undefined
+          ? deps.store.listRuns({ limit: 1 })[0]
+          : scope
+            ? deps.store.listRuns({ limit: 1, scope })[0]
+            : undefined;
+        return {
+          exitCode: 0,
+          stdout: `No Xcode activity running.${last ? `\nLast: ${describeRun(last, present)}` : ""}\n`,
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: `${open.length} active:\n${open.map((entry) => describeRun(entry, present)).join("\n")}\n`,
+      };
+    },
+  });
 
-      switch (command) {
-        case "status": {
-          const scope = await scopeForInvocation(ctx);
-          const open = deps.store
-            .listUnresolved()
-            .filter((run) => mayReadRun(run, scope));
-          if (open.length === 0) {
-            const last = scope === undefined
-              ? deps.store.listRuns({ limit: 1 })[0]
-              : scope
-                ? deps.store.listRuns({ limit: 1, scope })[0]
-                : undefined;
-            return {
-              exitCode: 0,
-              stdout: `No Xcode activity running.${last ? `\nLast: ${describeRun(last, present)}` : ""}\n`,
-            };
-          }
+  const commands: Record<string, PluginCliCommand> = {
+    status: statusCmd,
+    runs: cliCommand({
+      summary: "Recent builds and test runs",
+      options: {
+        project: { type: "string", description: "Filter by project id." },
+        kind: {
+          type: "enum",
+          values: ["build", "test", "archive", "analyze", "index", "package", "unknown"] as const,
+          description: "Filter by run kind.",
+        },
+        limit: {
+          type: "integer",
+          min: 1,
+          max: 100,
+          default: 25,
+          description: "Maximum runs to show.",
+        },
+      },
+      async run({ options }, ctx: PluginCliContext): Promise<CliResult> {
+        deps.refreshProjectNames();
+        const scope = await scopeForInvocation(ctx);
+        const rows = scope === null
+          ? []
+          : deps.store.listRuns({
+              projectId: options.project ?? null,
+              kind: options.kind,
+              limit: options.limit,
+              ...(scope ? { scope } : {}),
+            });
+        return {
+          exitCode: 0,
+          stdout: rows.length
+            ? `${rows.map((entry) => describeRun(entry, present)).join("\n")}\n`
+            : "No runs recorded yet.\n",
+        };
+      },
+    }),
+    show: cliCommand({
+      summary: "Detail for one run",
+      positionals: [{ name: "runId", description: "Run id to inspect" }],
+      async run({ positionals }, ctx: PluginCliContext): Promise<CliResult> {
+        deps.refreshProjectNames();
+        const scope = await scopeForInvocation(ctx);
+        return show(positionals.runId, scope);
+      },
+    }),
+    roots: cliCommand({
+      summary: "Discovered DerivedData roots",
+      async run(_input, ctx: PluginCliContext): Promise<CliResult> {
+        deps.refreshProjectNames();
+        const scope = await scopeForInvocation(ctx);
+        const roots = deps.store.listRoots().filter((root) =>
+          scope === undefined
+            ? true
+            : scope !== null &&
+              scope.projectId !== null &&
+              root.projectId === scope.projectId,
+        );
+        if (!roots.length) {
           return {
             exitCode: 0,
-            stdout: `${open.length} active:\n${open.map((entry) => describeRun(entry, present)).join("\n")}\n`,
+            stdout:
+              "No DerivedData roots yet; they are learned from running builds.\n",
           };
         }
-        case "runs": {
-          const scope = await scopeForInvocation(ctx);
-          const limitRaw = Number(flag(rest, "limit"));
-          const rows = scope === null
-            ? []
-            : deps.store.listRuns({
-                projectId: flag(rest, "project"),
-                kind:
-                  (flag(rest, "kind") as Run["kind"] | null) ?? undefined,
-                limit:
-                  Number.isFinite(limitRaw) && limitRaw > 0
-                    ? Math.min(Math.floor(limitRaw), 100)
-                    : 25,
-                ...(scope ? { scope } : {}),
-              });
-          return {
-            exitCode: 0,
-            stdout: rows.length
-              ? `${rows.map((entry) => describeRun(entry, present)).join("\n")}\n`
-              : "No runs recorded yet.\n",
-          };
-        }
-        case "show": {
-          const scope = await scopeForInvocation(ctx);
-          return show(rest[0], scope);
-        }
-        case "roots": {
-          const scope = await scopeForInvocation(ctx);
-          const roots = deps.store.listRoots().filter((root) =>
-            scope === undefined
-              ? true
-              : scope !== null &&
-                scope.projectId !== null &&
-                root.projectId === scope.projectId,
-          );
-          if (!roots.length) {
-            return {
-              exitCode: 0,
-              stdout:
-                "No DerivedData roots yet — they are learned from running builds.\n",
-            };
-          }
-          const lines = roots.map(
-            (root) =>
-              `${root.discoveredVia.padEnd(13)} ${
-                root.projectId
-                  ? (deps.projectName(root.projectId) ?? root.projectId)
-                  : "—"
-              }`.padEnd(32) + root.path,
-          );
-          return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
-        }
-        case "run":
-          return run(rest, ctx);
-        case "wait":
-          return waitFor(rest, ctx);
-        case "stop":
-          return stop(rest[0], ctx);
-        case "shim": {
-          const action = rest[0] ?? "status";
-          if ((action === "install" || action === "uninstall") && ctx.threadId === undefined) {
-            return {
-              exitCode: 1,
-              stderr:
-                "Shim changes require a bb thread so a person can confirm them.\n",
-            };
-          }
-          if (action === "install" || action === "uninstall") {
-            if ((await scopeForInvocation(ctx)) === null) {
-              return {
-                exitCode: 1,
-                stderr: "The invoking checkout does not match this thread, so the host shim was not changed.\n",
-              };
-            }
-            const approved = await deps.confirmHostAction(
-              ctx.threadId!,
-              {
-                title:
-                  action === "install"
-                    ? "Install the host-wide xcodebuild shim?"
-                    : "Remove the host-wide xcodebuild shim?",
-                facts:
-                  action === "install"
-                    ? [
-                        "This writes a wrapper into the Xcode plugin data directory.",
-                        "It affects xcodebuild only after you add the shown directory to PATH.",
-                      ]
-                    : [
-                        "This removes the wrapper from the Xcode plugin data directory.",
-                        "Existing builds keep running, but new shell builds will no longer be wrapped.",
-                      ],
-                confirmLabel:
-                  action === "install" ? "Install shim" : "Remove shim",
-              },
-            );
-            if (!approved) {
-              return {
-                exitCode: 1,
-                stderr: `Shim ${action} was not confirmed.\n`,
-              };
-            }
-          }
-          return shim(action);
-        }
-        default:
+        const lines = roots.map(
+          (root) =>
+            `${root.discoveredVia.padEnd(13)} ${
+              root.projectId
+                ? (deps.projectName(root.projectId) ?? root.projectId)
+                : "—"
+            }`.padEnd(32) + root.path,
+        );
+        return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+      },
+    }),
+    run: cliCommand({
+      summary: "Start xcodebuild with live tracking, detached from this command",
+      options: {
+        wait: {
+          type: "boolean",
+          description: "Wait for the build to finish and print its verdict.",
+        },
+      },
+      positionals: [
+        { name: "command", description: "xcodebuild command arguments", variadic: true },
+      ],
+      passthrough: true,
+      async run({ options, positionals, passthrough }, ctx: PluginCliContext): Promise<CliResult> {
+        deps.refreshProjectNames();
+        const commandArgs = [...positionals.command, ...passthrough];
+        return run({ wait: Boolean(options.wait), commandArgs }, ctx);
+      },
+    }),
+    wait: cliCommand({
+      summary: "Block until a tracked run reports its verdict",
+      options: {
+        timeout: {
+          type: "integer",
+          min: 1,
+          max: Math.floor(MAX_WAIT_MS / 1000),
+          description: "Maximum seconds to wait.",
+        },
+      },
+      positionals: [{ name: "runId", description: "Run id to wait for" }],
+      async run({ options, positionals }, ctx: PluginCliContext): Promise<CliResult> {
+        deps.refreshProjectNames();
+        return waitFor({ id: positionals.runId, timeoutSec: options.timeout }, ctx);
+      },
+    }),
+    stop: cliCommand({
+      summary: "Stop a running tracked build",
+      positionals: [{ name: "runId", description: "Run id to stop" }],
+      async run({ positionals }, ctx: PluginCliContext): Promise<CliResult> {
+        deps.refreshProjectNames();
+        return stop(positionals.runId, ctx);
+      },
+    }),
+    shim: cliCommand({
+      summary: "PATH shim so every xcodebuild records real pass/fail",
+      positionals: [{ name: "action", description: "status, install, or uninstall" }],
+      async run({ positionals }, ctx: PluginCliContext): Promise<CliResult> {
+        deps.refreshProjectNames();
+        const action = positionals.action ?? "status";
+        if ((action === "install" || action === "uninstall") && ctx.threadId === undefined) {
           return {
             exitCode: 1,
-            // `sim` is dispatched by `server.ts` before this ever runs, so it
-            // is not in `CLI_COMMANDS` — and a hint that omits half the
-            // commands is how people conclude a feature does not exist.
-            stderr: `Unknown command '${command}'. Try: ${[...CLI_COMMANDS.map((entry) => entry.name), "sim"].join(", ")}\n`,
+            stderr:
+              "Shim changes require a bb thread so a person can confirm them.\n",
           };
-      }
+        }
+        if (action === "install" || action === "uninstall") {
+          if ((await scopeForInvocation(ctx)) === null) {
+            return {
+              exitCode: 1,
+              stderr: "The invoking checkout does not match this thread, so the host shim was not changed.\n",
+            };
+          }
+          const approved = await confirm(
+            ctx.threadId!,
+            {
+              title:
+                action === "install"
+                  ? "Install the host-wide xcodebuild shim?"
+                  : "Remove the host-wide xcodebuild shim?",
+              facts:
+                action === "install"
+                  ? [
+                      "This writes a wrapper into the Xcode plugin data directory.",
+                      "It affects xcodebuild only after you add the shown directory to PATH.",
+                    ]
+                  : [
+                      "This removes the wrapper from the Xcode plugin data directory.",
+                      "Existing builds keep running, but new shell builds will no longer be wrapped.",
+                    ],
+              confirmLabel:
+                action === "install" ? "Install shim" : "Remove shim",
+            },
+            ctx.signal,
+          );
+          if (!approved || ctx.signal?.aborted) {
+            return {
+              exitCode: 1,
+              stderr: `Shim ${action} was not confirmed.\n`,
+            };
+          }
+        }
+        return shim(action);
+      },
+    }),
+  };
+
+  const defined = defineCli({
+    name: "xcode",
+    summary: "Track Xcode builds and tests",
+    root: statusCmd,
+    commands,
+    usageErrorExitCode: 1,
+  });
+
+  return {
+    show,
+    commands,
+    async dispatch(argv: string[], ctx: CliContext): Promise<CliResult> {
+      return defined.run(normalizeRunArgv(argv), ctx as PluginCliContext);
     },
   };
 }
 
-function flag(args: readonly string[], name: string): string | null {
-  const index = args.indexOf(`--${name}`);
-  return index !== -1 && args[index + 1] ? args[index + 1]! : null;
+/**
+ * Preserve `bb xcode run [--wait] xcodebuild -scheme App build` without
+ * requiring an explicit `--` separator before flags meant for `xcodebuild`.
+ */
+export function normalizeRunArgv(argv: readonly string[]): string[] {
+  if (argv[0] !== "run" || argv.includes("--")) return [...argv];
+  let index = 1;
+  while (index < argv.length) {
+    const token = argv[index]!;
+    if (token === "--help" || token === "-h") return [...argv];
+    if (token === "--wait") {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith("-")) return [...argv];
+    return [...argv.slice(0, index), "--", ...argv.slice(index)];
+  }
+  return [...argv];
+}
+
+/**
+ * Compose the single `bb xcode` CLI registration from the tracker and simulator
+ * command tables, preserving `sim`/`sims` group help, alias normalization, and
+ * unavailable-simulator messaging regardless of trailing flags.
+ */
+export function buildMergedCli(
+  buildCommands: Record<string, PluginCliCommand>,
+  simCommands: Record<string, PluginCliCommand> | null,
+) {
+  const mergedCommands: Record<string, PluginCliCommand> = {
+    ...buildCommands,
+  };
+  if (simCommands !== null) {
+    for (const [verb, cmd] of Object.entries(simCommands)) {
+      const verbAliases = (cmd.aliases ?? []).flatMap((alias) => [
+        `sim ${alias}`,
+        `sims ${alias}`,
+      ]);
+      mergedCommands[`sim ${verb}`] = {
+        ...cmd,
+        aliases: [`sims ${verb}`, ...verbAliases],
+      };
+    }
+  } else {
+    mergedCommands.sim = cliCommand({
+      summary: "Look at, and touch, an iOS simulator",
+      aliases: ["sims"],
+      positionals: [
+        { name: "args", description: "Simulator subcommand", variadic: true },
+      ],
+      run() {
+        return {
+          exitCode: 1,
+          stderr: "Simulators are not available on this server.\n",
+        };
+      },
+    });
+  }
+
+  const defined = defineCli({
+    name: "xcode",
+    summary: "Track Xcode builds and tests, and drive the simulators they run on",
+    root: buildCommands.status,
+    commands: mergedCommands,
+    usageErrorExitCode: 1,
+  });
+
+  return {
+    ...defined,
+    async run(argv: string[], ctx: PluginCliContext): Promise<CliResult> {
+      const first = argv[0];
+      const second = argv[1];
+      if (first === "sim" || first === "sims") {
+        if (simCommands === null) {
+          return {
+            exitCode: 1,
+            stderr: "Simulators are not available on this server.\n",
+          };
+        }
+        if (argv.length === 1) {
+          return defined.run(["sim", "--help"], ctx);
+        }
+        if (first === "sims") {
+          return defined.run(["sim", ...argv.slice(1)], ctx);
+        }
+      } else if (first === "help" && (second === "sim" || second === "sims")) {
+        if (simCommands === null) {
+          return {
+            exitCode: 1,
+            stderr: "Simulators are not available on this server.\n",
+          };
+        }
+        if (second === "sims") {
+          return defined.run(["help", "sim", ...argv.slice(2)], ctx);
+        }
+      }
+      return defined.run(normalizeRunArgv(argv), ctx);
+    },
+  };
 }
 
 export function capOutput(text: string): string {
@@ -681,24 +912,70 @@ export function capOutput(text: string): string {
     : `${text.slice(0, 200_000)}\n… truncated …\n`;
 }
 
-/** The real path when it exists here, otherwise the resolved one. */
-async function physicalPath(path: string): Promise<string> {
-  const resolved = resolve(path);
+/**
+ * Compare cwd against the scope root.
+ *
+ * Remote checkouts do not live on this Mac's disk, so they compare lexically
+ * with POSIX normalization. Local checkouts resolve through `realpath` so
+ * symlink aliases match and broken/looping symlinks fail closed instead of
+ * falling back to lexical comparison against a real checkout.
+ */
+async function resolveScopePair(
+  rawCwd: string,
+  rawRoot: string,
+  isRemote: boolean,
+): Promise<{ cwd: string; root: string } | null> {
+  if (isRemote) {
+    return { cwd: posix.resolve(rawCwd), root: posix.resolve(rawRoot) };
+  }
+  const resolvedCwd = resolve(rawCwd);
+  const resolvedRoot = resolve(rawRoot);
+  const [cwdResult, rootResult] = await Promise.all([
+    tryRealpath(resolvedCwd),
+    tryRealpath(resolvedRoot),
+  ]);
+  if (cwdResult.kind === "error" || rootResult.kind === "error") return null;
+  if (rootResult.kind === "ok") {
+    return cwdResult.kind === "ok" ? { cwd: cwdResult.path, root: rootResult.path } : null;
+  }
+  // Both paths are absent on disk (e.g., synthetic fixtures in unit tests).
+  return cwdResult.kind === "enoent" ? { cwd: resolvedCwd, root: resolvedRoot } : null;
+}
+
+async function tryRealpath(
+  path: string,
+): Promise<{ kind: "ok"; path: string } | { kind: "enoent" } | { kind: "error" }> {
   try {
-    return await realpath(resolved);
-  } catch {
-    return resolved;
+    return { kind: "ok", path: await realpath(path) };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? { kind: "enoent" }
+      : { kind: "error" };
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function abortPromise(signal?: AbortSignal): Promise<void> {
-  if (!signal) return new Promise(() => undefined);
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    signal.addEventListener("abort", () => resolve(), { once: true });
-  });
+async function raceWait(
+  completed: Promise<unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    await Promise.race([
+      completed,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+        if (signal) {
+          onAbort = () => resolve();
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
 }

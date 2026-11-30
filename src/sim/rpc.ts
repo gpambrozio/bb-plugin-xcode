@@ -7,9 +7,17 @@
  * cannot show it while the call that would tell it is still open. `doctor`
  * answers from the preflight cache.
  */
-import type { Ctx } from "./context.js";
+import { cleanScopeHints, type Ctx } from "./context.js";
 import type { LiveState } from "./live.js";
-import { DRIVABLE_PLATFORMS, pickDefaultDevice, SimctlError, type SimDevice } from "./devices.js";
+import {
+  DRIVABLE_PLATFORMS,
+  findDeviceByNameOrUdid,
+  pickDefaultDevice,
+  SimctlError,
+  type Family,
+  type Platform,
+  type SimDevice,
+} from "./devices.js";
 import { pickSimulator, udidFromDestination, type RunDestination } from "./pick.js";
 
 /**
@@ -20,10 +28,11 @@ import { pickSimulator, udidFromDestination, type RunDestination } from "./pick.
  */
 const RECENT_DESTINATION_LIMIT = 200;
 
-/** The newest tracked build per simulator, keyed by upper-cased UDID. */
+/** The newest local tracked build per simulator, keyed by upper-cased UDID. */
 export function latestBuildPerDevice(runs: readonly RunDestination[]): Map<string, number> {
   const newest = new Map<string, number>();
   for (const run of runs) {
+    if ((run.hostId ?? null) !== null) continue;
     const udid = udidFromDestination(run.destination);
     if (udid === null) continue;
     const seen = newest.get(udid);
@@ -53,11 +62,11 @@ function rankedAlternatives<T extends { udid: string; booted: boolean }>(
     ...order(candidates.filter((device) => !device.booted)),
   ];
 }
-import { allLooks, getFrame, recentCaptures, totalBytes, scopeCount } from "./frames.js";
+import { allLooks, getFrame, recentScopeCaptures, totalBytes, scopeCount } from "./frames.js";
 import { checkpoint } from "./store.js";
 import { describeUsage } from "./prune.js";
 import { formatBytes } from "./format.js";
-import { capture } from "./capture.js";
+import { capture, MAX_SETTLE_MS } from "./capture.js";
 import { makeStillsHandlers } from "./stills-rpc.js";
 import type { Frame } from "./model.js";
 import { overallState } from "./preflight.js";
@@ -175,16 +184,98 @@ export function toLiveStateDto(ctx: Ctx, state: LiveState): LiveStateDto {
   };
 }
 
+/**
+ * Parse a collector's cached simulator label (`"iOS 26.5"`, `"watchOS 11.2"`,
+ * `"tvOS 18.2"`, `"xrOS 2.2"`) into structured platform, family, and bare
+ * version for `simPick`'s fallback path.
+ */
+function parseCachedSimulator(sim: {
+  udid: string;
+  name: string;
+  os: string;
+}): SimDevice {
+  const os = sim.os.trim();
+  let platform: Platform;
+  let family: Family;
+  if (/^watchos\b/i.test(os) || /watch/i.test(sim.name)) {
+    platform = "watchOS";
+    family = "watch";
+  } else if (/^(?:visionos|xros)\b/i.test(os) || /vision/i.test(sim.name)) {
+    platform = "visionOS";
+    family = "vision";
+  } else if (/^tvos\b/i.test(os) || /apple\s*tv/i.test(sim.name)) {
+    platform = "tvOS";
+    family = "tv";
+  } else if (/^ipados\b/i.test(os) || /ipad/i.test(sim.name)) {
+    platform = "iPadOS";
+    family = "ipad";
+  } else {
+    platform = "iOS";
+    family = "iphone";
+  }
+  const osVersion = os.replace(/^(?:iOS|iPadOS|tvOS|watchOS|visionOS|xrOS)\s+/i, "");
+  return {
+    udid: sim.udid,
+    name: sim.name,
+    state: "Booted",
+    runtimeId: "",
+    osVersion,
+    platform,
+    family,
+    isAvailable: true,
+    lastBootedAt: null,
+  };
+}
+
 export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsStore()) {
+  // Hold the panel lease across an active pointer/pinch gesture (begin -> end)
+  // so an agent cannot interleave taps mid-drag. Bounded by `LEASE_TTL_MS` in
+  // `LeaseRegistry` so a disconnected panel can never wedge the device.
+  let panelGestureLease: { udid: string; release: () => void } | null = null;
+  const releasePanelGesture = (): void => {
+    const held = panelGestureLease;
+    panelGestureLease = null;
+    held?.release();
+  };
+
+  const confirmHintsFor = async (hints: {
+    threadId?: string | null;
+    projectId?: string | null;
+  }) => ({
+    threadId: hints.threadId,
+    projectId:
+      hints.projectId ??
+      (hints.threadId == null ? (await ctx.scopeForThread(null))?.projectId ?? null : null),
+  });
+
+  const requireRemoteHost = async (hostId: string) => {
+    if (ctx.remote === undefined) {
+      throw new Error("Remote Mac simulators are not available on this server.");
+    }
+    const hosts = await ctx.remote.listRemoteHosts();
+    const target = hosts.find((entry) => entry.id === hostId);
+    if (target === undefined) {
+      throw new Error(`Unknown remote Mac "${hostId}".`);
+    }
+    return { remote: ctx.remote, target };
+  };
+
   return {
     ...makeStillsHandlers(ctx),
-    async doctor({ refresh }: { refresh?: boolean }) {
+    async doctor({
+      refresh,
+      threadId,
+      projectId,
+    }: {
+      refresh?: boolean;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
       const preflight = refresh === true ? await ctx.refreshPreflight() : await ctx.preflight();
-      // A nav panel owns a route rather than a thread, so this is the default
-      // project's checkout. `scopeForThread` answers `null` when it cannot tell,
-      // and `null` here means "do not claim the checkout is elsewhere" — a
-      // refusal on a guess is worse than an attempt.
-      const scope = await ctx.scopeForThread(null);
+      // A nav panel owns a route rather than a thread, so omitting both hints
+      // resolves the default project's checkout. Passing `threadId`/`projectId`
+      // from a thread-scoped view checks that checkout's host instead.
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       return {
         probes: preflight.probes.map((probe) => ({
           id: probe.id,
@@ -216,7 +307,14 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         devices = result.devices;
         booted = result.bootedUdids;
       } catch {
-        return { device: null, booted: false, reason: null, because: null, alternatives: [] };
+        // Fall back to the tracker's cached booted simulator snapshot when a
+        // transient `simctl list` fails under load.
+        const cachedBooted = ctx.bootedSimulators?.() ?? [];
+        if (cachedBooted.length === 0) {
+          return { device: null, booted: false, reason: null, because: null, alternatives: [] };
+        }
+        devices = cachedBooted.map(parseCachedSimulator);
+        booted = cachedBooted.map((sim) => sim.udid);
       }
 
       const bootedSet = new Set(booted);
@@ -236,6 +334,8 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         runs: ctx.recentDestinations(RECENT_DESTINATION_LIMIT),
         threadId,
         projectId: (await ctx.scopeForInvocation({ threadId: threadId ?? undefined }))?.projectId ?? null,
+        // Local simulator picking must only consult builds targeting this Mac.
+        hostId: null,
         mirroring: live.device?.udid ?? null,
         // Ranked on the real `SimDevice` rows, not on reconstructed ones:
         // `pickDefaultDevice` sorts by OS version, model number and tier, and
@@ -275,9 +375,18 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async devices() {
-      const machines = await ctx.machines();
-      try {
-        const result = await ctx.live.devices();
+      const [machines, localRes, remoteRes] = await Promise.all([
+        ctx.machines(),
+        ctx.live.devices().then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+        ctx.remote
+          ? ctx.remote.listDevices().catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      if (localRes.ok) {
+        const result = localRes.value;
         // The tracker half already parses `-destination` off every xcodebuild
         // it sees; folding it in here is what makes "recently used" mean "the
         // device your work ran on", not merely "a device that was booted".
@@ -300,26 +409,28 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
           installedPlatforms: result.installedPlatforms,
           machine: machines.current,
           otherMachines: machines.others,
+          remoteMachines: remoteRes,
           error: null,
         };
-      } catch (error) {
-        // A failed `simctl list` is not "no devices exist". Saying so to
-        // someone with twelve simulators is how a tool loses trust in one
-        // screen.
-        return {
-          devices: [],
-          bootedUdids: [],
-          suggested: null,
-          hasDrivableRuntime: false,
-          installedPlatforms: [],
-          machine: machines.current,
-          otherMachines: machines.others,
-          error:
-            error instanceof SimctlError
-              ? `Xcode Simulators could not ask about simulators — ${error.message}`
-              : "Xcode Simulators could not ask about simulators — `xcrun simctl list` failed.",
-        };
       }
+      const error = localRes.error;
+      // A failed `simctl list` is not "no devices exist". Saying so to
+      // someone with twelve simulators is how a tool loses trust in one
+      // screen.
+      return {
+        devices: [],
+        bootedUdids: [],
+        suggested: null,
+        hasDrivableRuntime: false,
+        installedPlatforms: [],
+        machine: machines.current,
+        otherMachines: machines.others,
+        remoteMachines: remoteRes,
+        error:
+          error instanceof SimctlError
+            ? `Xcode Simulators could not ask about simulators — ${error.message}`
+            : "Xcode Simulators could not ask about simulators — `xcrun simctl list` failed.",
+      };
     },
 
     async liveState({ reportStall, stallCleared }: { reportStall?: boolean; stallCleared?: boolean }) {
@@ -373,60 +484,227 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
         if (target === null || target.udid !== erase) {
           throw new Error("Only the simulator currently shown in the panel can be erased.");
         }
-        const approved = await ctx.confirmAction(
-          { threadId, projectId },
-          {
-            title: "Erase this simulator?",
-            facts: [
-              `Every app, login, and setting on ${target.name} (${target.udid}) will be deleted.`,
-              "This cannot be undone, and the simulator shuts down while it happens.",
-            ],
-            confirmLabel: "Erase permanently",
-          },
-        );
+        const approved = await ctx.confirmAction(await confirmHintsFor({ threadId, projectId }), {
+          title: "Erase this simulator?",
+          facts: [
+            `Every app, login, and setting on ${target.name} (${target.udid}) will be deleted.`,
+            "This cannot be undone, and the simulator shuts down while it happens.",
+          ],
+          confirmLabel: "Erase permanently",
+        });
         if (!approved) throw new Error("Erase was not confirmed.");
+        releasePanelGesture();
+        ctx.recordings?.onDeviceStopped(erase, ctx.live.address());
         await ctx.live.erase(erase);
       } else if (shutdown !== undefined) {
         const target = ctx.live.currentDevice();
         if (target === null || target.udid !== shutdown) {
           throw new Error("Only the simulator currently shown in the panel can be shut down.");
         }
-        const approved = await ctx.confirmAction(
-          { threadId, projectId },
-          {
-            title: "Shut down this simulator?",
-            facts: [`The running simulator ${target.name} (${target.udid}) and its active streams will stop.`],
-            confirmLabel: "Shut down",
-          },
-        );
+        const approved = await ctx.confirmAction(await confirmHintsFor({ threadId, projectId }), {
+          title: "Shut down this simulator?",
+          facts: [`The running simulator ${target.name} (${target.udid}) and its active streams will stop.`],
+          confirmLabel: "Shut down",
+        });
         if (!approved) throw new Error("Shutdown was not confirmed.");
+        releasePanelGesture();
+        ctx.recordings?.onDeviceStopped(shutdown, ctx.live.address());
         await ctx.live.shutdown(shutdown);
       } else {
+        releasePanelGesture();
+        ctx.recordings?.onDeviceStopped(undefined, ctx.live.address());
         await ctx.live.stop();
       }
       return toLiveStateDto(ctx, ctx.live.state());
     },
 
-    async liveCapture({ label, settleMs }: { label?: string; settleMs?: number }) {
-      const result = await captureNow(ctx, label ?? null, settleMs);
-      const frame = getFrame(ctx.db, result.frameId);
-      if (frame === null) throw new Error("The capture was written but could not be read back.");
-      ctx.publish("look");
-      return { frame: toFrameDto(ctx.pluginId, frame), summary: result.summary };
+    async liveCapture({
+      label,
+      settleMs,
+      threadId,
+      projectId,
+    }: {
+      label?: string;
+      settleMs?: number;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const udid = ctx.live.currentDevice()?.udid ?? null;
+      const lease = ctx.leases.acquire(null, udid);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const result = await captureNow(ctx, label ?? null, settleMs, {
+          threadId,
+          projectId,
+          ...(udid === null ? {} : { udid }),
+          localOnly: true,
+        });
+        const frame = getFrame(ctx.db, result.frameId);
+        if (frame === null) throw new Error("The capture was written but could not be read back.");
+        ctx.publish("look");
+        return { frame: toFrameDto(ctx.pluginId, frame), summary: result.summary };
+      } finally {
+        lease.release();
+      }
     },
 
-    async liveFrames({ limit }: { limit?: number }) {
-      const device = ctx.live.currentDevice();
-      if (device === null) return { frames: [] };
-      const scope = await ctx.scopeForThread(null);
+    async liveFrames({
+      limit,
+      threadId,
+      projectId,
+    }: {
+      limit?: number;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
       if (scope === null) return { frames: [] };
-      const frames = recentCaptures(ctx.db, scope.scope.scopeKey, device.udid, limit ?? 12);
+      const device = ctx.live.currentDevice();
+      const frames = recentScopeCaptures(
+        ctx.db,
+        scope.scope.scopeKey,
+        device?.udid ?? null,
+        limit ?? 12,
+      );
       return { frames: frames.map((frame) => toFrameDto(ctx.pluginId, frame)) };
+    },
+
+    liveRecordStatus() {
+      if (ctx.recordings === undefined) {
+        return { recording: false, udid: null, deviceName: null, startedAt: null, last: null };
+      }
+      return ctx.recordings.status();
+    },
+
+    async liveRecordStart({
+      codec,
+      fps,
+      threadId,
+    }: {
+      codec?: "h264" | "hevc";
+      fps?: number;
+      threadId?: string | null;
+    }) {
+      if (ctx.recordings === undefined) {
+        throw new Error("Simulator video recording is not available on this server.");
+      }
+      const device = ctx.live.currentDevice();
+      if (device === null) throw new Error("No simulator is running.");
+      const address = ctx.live.address();
+      if (address === null) throw new Error("The capture host is not running.");
+      const lease = ctx.leases.acquire(threadId ?? null, device.udid);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        return await ctx.recordings.start(address, device, {
+          ...(codec === undefined ? {} : { codec }),
+          ...(fps === undefined ? {} : { fps }),
+        });
+      } finally {
+        lease.release();
+      }
+    },
+
+    async liveRecordStop(input?: { threadId?: string | null } | null) {
+      if (ctx.recordings === undefined) {
+        throw new Error("Simulator video recording is not available on this server.");
+      }
+      const udid = ctx.recordings.status().udid ?? ctx.live.currentDevice()?.udid ?? null;
+      const lease = ctx.leases.acquire(input?.threadId ?? null, udid);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const address = ctx.live.address();
+        return await ctx.recordings.stop(address);
+      } finally {
+        lease.release();
+      }
+    },
+
+    async remoteSimBoot({
+      hostId,
+      udid,
+      threadId,
+      projectId,
+    }: {
+      hostId: string;
+      udid: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const { remote, target } = await requireRemoteHost(hostId);
+      const approved = await ctx.confirmAction(await confirmHintsFor({ threadId, projectId }), {
+        title: `Boot simulator on ${target.name}?`,
+        facts: [`Machine: ${target.name}`, `Simulator UDID: ${udid}`],
+        confirmLabel: "Boot simulator",
+      });
+      if (!approved) throw new Error("Remote simulator boot was not confirmed.");
+      const result = await remote.boot(target.id, udid);
+      ctx.publish("live");
+      return result;
+    },
+
+    async remoteSimShutdown({
+      hostId,
+      udid,
+      threadId,
+      projectId,
+    }: {
+      hostId: string;
+      udid: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const { remote, target } = await requireRemoteHost(hostId);
+      const approved = await ctx.confirmAction(await confirmHintsFor({ threadId, projectId }), {
+        title: `Shut down simulator on ${target.name}?`,
+        facts: [`Machine: ${target.name}`, `Simulator UDID: ${udid}`],
+        confirmLabel: "Shut down",
+      });
+      if (!approved) throw new Error("Remote simulator shutdown was not confirmed.");
+      const result = await remote.shutdown(target.id, udid);
+      ctx.publish("live");
+      return result;
+    },
+
+    async remoteSimCapture({
+      hostId,
+      udid,
+      label,
+      threadId,
+      projectId,
+    }: {
+      hostId: string;
+      udid: string;
+      label?: string;
+      threadId?: string | null;
+      projectId?: string | null;
+    }) {
+      const { remote, target } = await requireRemoteHost(hostId);
+      const scope = await ctx.scopeForInvocation(cleanScopeHints({ threadId, projectId }));
+      if (scope === null) {
+        throw new Error("Xcode Simulators could not work out which project this is.");
+      }
+      const lease = ctx.leases.acquire(threadId ?? null, `remote:${target.id}:${udid}`);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const result = await remote.capture(ctx, {
+          hostId: target.id,
+          udid,
+          scope,
+          label: label ?? null,
+        });
+        const frame = getFrame(ctx.db, result.frameId);
+        if (frame === null) throw new Error("The capture was written but could not be read back.");
+        ctx.publish("look");
+        return { frame: toFrameDto(ctx.pluginId, frame), summary: result.summary };
+      } finally {
+        lease.release();
+      }
     },
 
     async purgePreview() {
       const looks = allLooks(ctx.db);
-      const bytes = totalBytes(ctx.db);
+      const recordingBytes = (await ctx.recordings?.totalBytes()) ?? 0;
+      const bytes = totalBytes(ctx.db) + recordingBytes;
       const scopes = scopeCount(ctx.db);
       return {
         looks: looks.length,
@@ -437,17 +715,18 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async purgeApply(hints: { threadId?: string | null; projectId?: string | null }) {
-      const approved = await ctx.confirmAction(hints, {
+      const approved = await ctx.confirmAction(await confirmHintsFor(hints), {
         title: "Remove every stored simulator frame?",
         facts: [
-          "All captured frames, preview runs, baselines, and their database records will be removed.",
+          "All captured frames, recordings, preview runs, baselines, and their database records will be removed.",
           "This cannot be undone.",
         ],
         confirmLabel: "Remove all stored frames",
       });
       if (!approved) throw new Error("Purge was not confirmed.");
       const looks = allLooks(ctx.db);
-      const bytes = totalBytes(ctx.db);
+      const recordingBytes = (await ctx.recordings?.removeAll()) ?? 0;
+      const bytes = totalBytes(ctx.db) + recordingBytes;
       await ctx.store.removeAll();
       // Everything, including the tombstones: purge is the uninstall path, and
       // half-removing someone's data is worse than not offering to.
@@ -458,37 +737,65 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async liveInput({ step }: { step: Step }) {
-      const socket = ctx.live.requireSocket();
-      const result = await executeStep(socket, step, coordinatesOnly, {
-        pasteText: (text) => ctx.live.pasteText(text),
-      });
-      // A tap can move the foreground app, and the meta line under the frame
-      // claims to say which one is there.
-      if (step.kind === "tap" || step.kind === "button") {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const lease = ctx.leases.acquire(null);
+      if (!lease.ok) throw new Error(lease.reason);
+      try {
+        const socket = ctx.live.requireSocket();
+        const result = await executeStep(socket, step, coordinatesOnly, {
+          pasteText: (text) => ctx.live.pasteText(text),
+        });
+        // A tap can move the foreground app, and the meta line under the frame
+        // claims to say which one is there.
+        if (step.kind === "tap" || step.kind === "button") {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { log: result.log, dropped: result.dropped };
+      } finally {
+        lease.release();
       }
-      return { log: result.log, dropped: result.dropped };
     },
 
     async liveTouch({ phase, x, y }: { phase: "begin" | "move" | "end"; x: number; y: number }) {
-      const ok = ctx.live.touch(phase, x, y);
-      // A finger coming up can move the foreground app, and the meta line
-      // claims to say which one is there. Once per gesture end — never per
-      // move, or the probe would run at display rate.
-      if (phase === "end") {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const udid = ctx.live.currentDevice()?.udid ?? "none";
+      if (panelGestureLease !== null && panelGestureLease.udid !== udid) {
+        releasePanelGesture();
       }
-      return { ok };
+      const lease = ctx.leases.acquire(null, udid);
+      if (!lease.ok) return { ok: false };
+      if (phase === "begin") {
+        // Hold across the full gesture (begin -> move -> end), releasing any
+        // prior unclosed panel gesture handle while keeping the new lease held.
+        releasePanelGesture();
+        panelGestureLease = { udid, release: lease.release };
+      }
+      let ok = false;
+      try {
+        ok = ctx.live.touch(phase, x, y);
+        // A finger coming up can move the foreground app, and the meta line
+        // claims to say which one is there. Once per gesture end — never per
+        // move, or the probe would run at display rate.
+        if (phase === "end") {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { ok };
+      } finally {
+        if (phase === "begin") {
+          if (!ok) releasePanelGesture();
+        } else {
+          lease.release();
+          if (phase === "end") releasePanelGesture();
+        }
+      }
     },
 
     async uiOptions() {
@@ -506,18 +813,49 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
     },
 
     async liveStream({ events }: { events: LiveStreamEvent[] }) {
-      const ok = ctx.live.stream(events);
-      // Same probe, same discipline: once per batch that lifts a finger,
-      // never per move.
-      if (ok && events.some((event) => event.kind !== "scroll" && event.phase === "end")) {
-        detach(
-          () => ctx.live.pollForeground().then(() => undefined),
-          () => {
-            // The accessibility service warms up after the device does.
-          },
-        );
+      const udid = ctx.live.currentDevice()?.udid ?? "none";
+      if (panelGestureLease !== null && panelGestureLease.udid !== udid) {
+        releasePanelGesture();
       }
-      return { ok };
+      const lease = ctx.leases.acquire(null, udid);
+      if (!lease.ok) return { ok: false };
+      let gestureActive = panelGestureLease !== null;
+      let sawEnd = false;
+      for (const event of events) {
+        if (event.kind === "scroll") continue;
+        if (event.phase === "begin") gestureActive = true;
+        else if (event.phase === "end") {
+          gestureActive = false;
+          sawEnd = true;
+        }
+      }
+      let ok = false;
+      try {
+        ok = ctx.live.stream(events);
+        // Same probe, same discipline: once per batch that lifts a finger,
+        // never per move.
+        if (ok && sawEnd) {
+          detach(
+            () => ctx.live.pollForeground().then(() => undefined),
+            () => {
+              // The accessibility service warms up after the device does.
+            },
+          );
+        }
+        return { ok };
+      } finally {
+        if (ok && gestureActive) {
+          if (panelGestureLease === null) {
+            panelGestureLease = { udid, release: lease.release };
+          } else {
+            // Existing panelGestureLease already holds depth=1; drop the re-entrant hold.
+            lease.release();
+          }
+        } else {
+          lease.release();
+          if (!gestureActive) releasePanelGesture();
+        }
+      }
     },
   };
 }
@@ -529,20 +867,203 @@ export function makeRpcHandlers(ctx: Ctx, liveStreamStats = new LiveStreamStatsS
  * Shared by the RPC handler, the agent tool and `bb xcode sim shot`, so a frame taken
  * three ways is one frame taken one way.
  */
+export interface CaptureNowOptions {
+  threadId?: string | null;
+  projectId?: string | null;
+  cwd?: string | null;
+  udid?: string | null;
+  /** Target an enrolled remote Mac by name or host id over `bb.host`. */
+  host?: string | null;
+  /** Constrain capture to the local Mac (used by liveCapture and simulator_drive). */
+  localOnly?: boolean;
+  signal?: AbortSignal;
+}
+
+async function waitSettle(settleMs?: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new Error("Capture aborted.");
+  const settle = Math.min(MAX_SETTLE_MS, Math.max(0, settleMs ?? 0));
+  if (settle <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error("Capture aborted."));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, settle);
+    timer.unref?.();
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+async function resolveRemoteCaptureUdid(
+  ctx: Ctx,
+  hostId: string,
+  hostName: string,
+  wanted: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (ctx.remote === undefined) {
+    throw new Error("Remote Mac simulators are not available on this server.");
+  }
+  const machine = await ctx.remote.listHostDevices(hostId, signal);
+  if (machine === null || !machine.online) {
+    throw new Error(`${hostName} is offline or unavailable.`);
+  }
+  const lowered = wanted.trim().toLowerCase();
+  const bootedFirst = [...machine.devices].sort((a, b) => {
+    const ab = a.state === "Booted" ? 0 : 1;
+    const bb = b.state === "Booted" ? 0 : 1;
+    if (ab !== bb) return ab - bb;
+    return b.osVersion.localeCompare(a.osVersion, undefined, { numeric: true });
+  });
+  if (lowered !== "") {
+    const matched =
+      bootedFirst.find((d) => d.udid.toLowerCase() === lowered) ??
+      bootedFirst.find((d) => d.name.toLowerCase() === lowered) ??
+      bootedFirst.find((d) => d.name.toLowerCase().includes(lowered));
+    if (matched === undefined) {
+      throw new Error(`No simulator matched "${wanted}" on ${hostName}.`);
+    }
+    if (matched.state !== "Booted") {
+      throw new Error(`${matched.name} on ${hostName} is not booted.`);
+    }
+    return matched.udid;
+  }
+  const booted = bootedFirst.filter((d) => d.state === "Booted");
+  if (booted.length === 0) {
+    throw new Error(`No simulator is booted on ${hostName}.`);
+  }
+  return booted[0]!.udid;
+}
+
+async function captureOnRemoteHost(
+  ctx: Ctx,
+  target: { id: string; name: string },
+  scope: NonNullable<Awaited<ReturnType<Ctx["scopeForInvocation"]>>>,
+  wanted: string,
+  label: string | null,
+  settleMs: number | undefined,
+  options?: CaptureNowOptions,
+): Promise<Awaited<ReturnType<typeof capture>>> {
+  if (ctx.remote === undefined) {
+    throw new Error("Remote Mac simulators are not available on this server.");
+  }
+  const remoteUdid = await resolveRemoteCaptureUdid(
+    ctx,
+    target.id,
+    target.name,
+    wanted,
+    options?.signal,
+  );
+  const lease = ctx.leases.acquire(options?.threadId ?? null, `remote:${target.id}:${remoteUdid}`);
+  if (!lease.ok) throw new Error(lease.reason);
+  try {
+    await waitSettle(settleMs, options?.signal);
+    return await ctx.remote.capture(ctx, {
+      hostId: target.id,
+      udid: remoteUdid,
+      scope,
+      label,
+      signal: options?.signal,
+    });
+  } finally {
+    lease.release();
+  }
+}
+
 export async function captureNow(
   ctx: Ctx,
   label: string | null,
   settleMs?: number,
+  options?: CaptureNowOptions,
 ): Promise<Awaited<ReturnType<typeof capture>>> {
-  const device = ctx.live.currentDevice();
+  const wanted = options?.udid?.trim() ?? "";
+  const explicitHost = options?.host?.trim() ?? "";
+
+  if (explicitHost !== "") {
+    if (ctx.remote === undefined) {
+      throw new Error("Remote Mac simulators are not available on this server.");
+    }
+    const target = await ctx.remote.resolveRemoteHost(explicitHost);
+    if (target === null) {
+      throw new Error(`No enrolled remote Mac matched "${explicitHost}".`);
+    }
+    const scope = await ctx.scopeForInvocation(
+      cleanScopeHints({
+        threadId: options?.threadId,
+        projectId: options?.projectId,
+        cwd: options?.cwd,
+      }),
+    );
+    if (scope === null) {
+      throw new Error("Xcode Simulators could not work out which project this is.");
+    }
+    return captureOnRemoteHost(ctx, target, scope, wanted, label, settleMs, options);
+  }
+
+  let cachedScope: Awaited<ReturnType<Ctx["scopeForInvocation"]>> | undefined;
+  const getScope = async () => {
+    if (cachedScope === undefined) {
+      cachedScope = await ctx.scopeForInvocation(
+        cleanScopeHints({
+          threadId: options?.threadId,
+          projectId: options?.projectId,
+          cwd: options?.cwd,
+        }),
+      );
+    }
+    return cachedScope;
+  };
+  if (ctx.remote !== undefined && options?.localOnly !== true) {
+    const scope = await getScope();
+    if (scope !== null && scope.checkoutElsewhere !== null && scope.hostId != null) {
+      const target = (await ctx.remote.listRemoteHosts()).find((h) => h.id === scope.hostId);
+      if (target !== undefined) {
+        return captureOnRemoteHost(ctx, target, scope, wanted, label, settleMs, options);
+      }
+    }
+  }
+
+  const current = ctx.live.currentDevice();
+  let device = current;
+  let screen = ctx.live.state().screen;
+
+  if (wanted !== "") {
+    if (current !== null && current.udid.toLowerCase() === wanted.toLowerCase()) {
+      device = current;
+    } else {
+      const devices = await ctx.driver.list(options?.signal);
+      const matched = findDeviceByNameOrUdid(devices, wanted);
+      if (matched === null) {
+        throw new Error(`No simulator matched "${wanted}".`);
+      }
+      if (matched.state !== "Booted") {
+        throw new Error(`${matched.name} is not booted.`);
+      }
+      device = { udid: matched.udid, name: matched.name, osVersion: matched.osVersion };
+      screen = null;
+    }
+  }
+
   if (device === null) throw new Error("No simulator is running.");
   const address = ctx.live.address();
   if (address === null) throw new Error("The capture host is not running.");
-  const scope = await ctx.scopeForThread(null);
+  const scope = await getScope();
   if (scope === null) {
     throw new Error("Xcode Simulators could not work out which project this is.");
   }
-  const head = await ctx.gitHead(scope.scope.checkoutPath);
+  const head =
+    scope.checkoutElsewhere !== null
+      ? { commitSha: null, branch: null }
+      : await ctx.gitHead(scope.scope.checkoutPath);
   return capture({
     db: ctx.db,
     store: ctx.store,
@@ -552,9 +1073,10 @@ export async function captureNow(
     projectId: scope.projectId,
     commitSha: head.commitSha,
     branch: head.branch,
-    screen: ctx.live.state().screen,
+    screen,
     label,
     settleMs,
+    signal: options?.signal,
     now: Date.now,
   });
 }

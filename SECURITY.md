@@ -10,11 +10,13 @@ The focused security regression suites are:
 - `test/build-security.test.ts`
 - `test/agent-scope-security.test.ts`
 - `test/host-builds.test.ts`
+- `test/host-sim.test.ts`
 - `test/remote-builds.test.ts`
 - `test/bounded-file.test.ts`
 - `test/stream.test.ts`
 - `test/sim/sim-host-security.test.ts`
 - `test/sim/sim-host-client-security.test.ts`
+- `test/sim/recording.test.ts`
 - `test/sim/connection-limit.test.ts`
 - `test/sim/private-stream-routes.test.ts`
 - `test/sim/private-transport-source.test.ts`
@@ -24,10 +26,14 @@ The focused security regression suites are:
 
 `bb xcode run` and the `xcode_build` tool execute only
 `/usr/bin/xcodebuild`. Their working directory and caller-selected input/output
-paths are confined, through real paths and existing symlink ancestors, to the
-invoking thread's checkout. Caller-provided result-stream and result-bundle
-paths are replaced with plugin-owned temporary paths. Host-mutating Xcode
-download, import, and provisioning modes are refused.
+paths (including Xcode 27 flags, `@path` response files, and multi-token compiler,
+linker, or search-path build settings) are confined component-by-component through
+`lstat`/`readlink` to the invoking thread's checkout, refusing dangling symlinks
+and `<symlink>/..` escapes. Tilde and deferred `$VAR`
+expansions in path flags or path-like build settings are refused. Caller-provided
+result-stream and result-bundle paths are replaced with plugin-owned temporary
+paths. Host-mutating Xcode download, import, localization, license, `-IDE*`
+defaults override, and provisioning modes are refused.
 
 Children receive a small environment allowlist rather than the bb server's
 provider, plugin, and tunnel credentials. Stream reads, individual streamed
@@ -105,6 +111,34 @@ checkout path on the same branch, so a path or checkout-name match only counts
 for a run on the scope's own machine; a thread can never read, wait on or stop
 a build on another Mac through such a match.
 
+### Simulators and Stills on another Mac
+
+When a project checkout or simulator lives on an enrolled remote Mac, simulator
+listing, boot/shutdown, bounded screenshot capture, and Stills preview rendering
+run inside that Mac's `bb.host` worker (`host.ts`, `src/host/sim.ts`) over bb's
+authenticated host-RPC channel. Zero network listeners, shared ports, or tunnels
+are opened on the remote Mac.
+
+- Remote device discovery caches per-host results with offline backoff and
+  explicit per-call timeouts, and validates every UDID against strict UUID syntax.
+- Remote `simBoot` and `simShutdown` require server-side host-owned confirmation
+  naming the remote Mac and simulator UDID before contacting the worker.
+- Remote `bb xcode sim shot --host <mac>` requires host-owned confirmation when
+  crossing out of the invoking thread's checkout host, and acquires a per-device
+  lease (`remote:<hostId>:<udid>`).
+- Remote screenshots are captured via fixed `/usr/bin/xcrun`, downscaled to JPEG,
+  validated via JPEG header parsing, capped at 2 MiB raw, and budgeted through
+  `beforeFrameImport`.
+- Remote Stills runs enforce concurrency limits, checkout and project-path
+  confinement (`confinedBuildCwd` + `assertConfinedFsPath`, skipping symlinks),
+  strict Xcode scheme/target allowlist validation (blocking `-` and `@`
+  response-file injection), exclusive per-run staging directories, cumulative
+  sidecar/reply ceilings well below bb's 8 MiB host-RPC limit, 4 MiB base64
+  frame-transfer batches with `O_NOFOLLOW`, server-side PNG header and
+  decompression-bomb validation, and cleanup in `finally` plus 2-hour stale
+  directory sweeping. Remote Stills execution requires host-owned confirmation
+  naming the target remote Mac and checkout path.
+
 ## Simulator capture host
 
 `serve-sim` runs in a disposable child process on an ephemeral `127.0.0.1`
@@ -118,21 +152,30 @@ The child wrapper:
   denies `/exec`, `/exec-ws`, and DevTools routes;
 - accepts the master capability only in a private request header;
 - derives a device-bound HMAC query capability for image URLs that opens only
-  that UDID's MJPEG/AVCC streams;
+  that UDID's MJPEG/AVCC streams, and reflects `Access-Control-Allow-Origin`
+  only for strict `http:` loopback origins (`127.0.0.1`, `localhost`, `[::1]`)
+  on already-authorized pixel stream responses;
 - keeps AVCC sharing and its random loopback key inside the raw child, with the
   private header accepted only by the exact allowlisted AVCC route;
 - caps all external pixel responses, across direct/proxied callers and both
   codecs, at four;
 - exposes encoder counters only through a master-header-only status route;
+- exposes MP4 recording control (`/helper/<udid>/recording`, `/recording/start`,
+  `/recording/stop`) only through master-header-only routes, streaming MP4 bytes
+  unbuffered straight to mode-`0600` files inside `<dataDir>/recordings`
+  (capped at 5 minutes, 128 MiB per clip, and 10 retained clips; served through
+  `GET /recording` with `auth: "local"`, strict id validation, `realpath`
+  confinement, `O_NOFOLLOW | O_NONBLOCK`, and sanitized `Content-Disposition`);
 - bounds control bodies, JSON responses, headers, connections, frame sizes,
   and client-side reads;
 - scrubs any `execToken` from forwarded JSON as a second line of defence;
 - contains synchronous and asynchronous middleware failures inside the child;
-- uses private temporary storage and a curated environment;
+- uses private temporary storage, a curated environment, and delivers per-boot
+  capabilities over the private `stdin` pipe rather than environment variables;
 - exits on parent stdin EOF, SIGTERM, or SIGINT, with a supervisor SIGKILL
   fallback.
 
-`serve-sim` is pinned exactly to `0.1.46`. Updating it requires re-running the
+`serve-sim` is pinned exactly to `0.1.49`. Updating it requires re-running the
 route-policy and response-scrubbing tests against the new middleware.
 
 ## Private simulator transport
@@ -171,13 +214,15 @@ but is not a defence against another process running as the same OS user.
 Simulator model tools and every CLI surface that can reveal or control live or
 stored simulator content are disabled by default and require the
 `allowAgentCapture` setting. Tools re-check it on every invocation, so turning
-it off revokes an already-registered tool immediately. Erase, shutdown, purge,
-and Stills test-target execution are enforced server-side through host-owned
-confirmations; a raw RPC caller cannot bypass the frontend dialog.
+it off revokes an already-registered tool immediately. Erase, shutdown, purge, Stills test-target execution, onboarding file writes,
+and preview baseline changes are enforced server-side through host-owned
+confirmations; a raw RPC caller cannot bypass the frontend dialog. Confirmations
+are serialized per thread rather than globally across unrelated threads.
 
 Agent-facing simulator CLI actions that cross a checkout or host-state boundary
-also require host confirmation: writing a capture, running a Stills test target,
-applying onboarding files, and changing a baseline. The confirmation names the
+require those same host confirmations, and `bb xcode stop` re-verifies process
+identity and start time after confirmation (refusing shared Xcode build
+services) before signalling any local process. The confirmation names the
 resolved checkout or destination before the action proceeds.
 
 Agent status and failure tools are always confined to the invoking thread's

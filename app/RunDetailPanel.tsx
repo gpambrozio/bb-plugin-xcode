@@ -2,8 +2,15 @@
  * Detail for the selected run, beside the list (never over it).
  */
 
-import { useEffect, useState } from "react";
-import { useRpc } from "@get-bb/plugin-sdk/app";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  experimental_FileLink as FileLink,
+  experimental_copyToClipboard,
+  useRealtime,
+  useRealtimeConnectionState,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,6 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
+import { XCODE_CHANNEL, isLiveProgressPayload } from "../src/channel";
 import type { rpcContract } from "../src/contract";
 import {
   type RunKind,
@@ -19,6 +27,8 @@ import {
   formatClock,
   formatDuration,
   formatLocation,
+  isSafeLineNumber,
+  isSafePosixHostPath,
   kindLabel,
   runTitle,
   statusLabel,
@@ -98,42 +108,113 @@ export function RunDetailPanel({
   closable?: boolean;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const connection = useRealtimeConnectionState();
   const [run, setRun] = useState<DetailRun | null>(null);
+  const [fileHostId, setFileHostId] = useState<string | null>(null);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [tests, setTests] = useState<TestResult[]>([]);
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [tab, setTab] = useState<"issues" | "tests" | "command">("issues");
+  const [userPickedTab, setUserPickedTab] = useState(false);
+  const reqSeq = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
-  const load = (id: string, quiet = false): void => {
-    if (!quiet) setLoading(true);
-    void rpc
-      .call("runDetail", { id })
-      .then((result) => {
-        setRun(result.run as DetailRun | null);
-        setFindings(result.findings as Finding[]);
-        setTests(result.tests as TestResult[]);
-      })
-      .catch(() => {
-        // The pane is keyed by run id, so a failed load renders the
-        // "Not found" state below rather than another run's data — and a
-        // rejection must not escape as an unhandled one.
-      })
-      .finally(() => setLoading(false));
-  };
+  const load = useCallback(
+    (id: string, quiet = false): void => {
+      const seq = ++reqSeq.current;
+      if (!quiet) {
+        setLoading(true);
+        setFetchError(null);
+      }
+      void rpc
+        .call("runDetail", { id })
+        .then((result) => {
+          if (!mounted.current || seq !== reqSeq.current) return;
+          setFetchError(null);
+          setRun(result.run as DetailRun | null);
+          setFileHostId(result.fileHostId ?? null);
+          setFindings(result.findings as Finding[]);
+          setTests(result.tests as TestResult[]);
+        })
+        .catch((error: unknown) => {
+          if (!mounted.current || seq !== reqSeq.current) return;
+          if (!quiet) {
+            setFetchError(error instanceof Error ? error.message : String(error));
+          }
+        })
+        .finally(() => {
+          if (mounted.current && seq === reqSeq.current) setLoading(false);
+        });
+    },
+    [rpc],
+  );
 
   useEffect(() => {
+    setUserPickedTab(false);
+    setTab("issues");
     load(runId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runId]);
+  }, [runId, load]);
+
+  const hasFailedTests = tests.some((test) => test.status === "failed");
+  useEffect(() => {
+    if (!userPickedTab && hasFailedTests) {
+      setTab("tests");
+    }
+  }, [userPickedTab, hasFailedTests]);
 
   const active = run?.status === "running" || run?.status === "finishing";
-  useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(() => load(runId, true), 3000);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, runId]);
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
-  const now = useNow(active);
+  // Replace blind 3s polling with event-driven realtime updates while active,
+  // trailing-edge throttled to 1s so rapid state transitions collapse cleanly.
+  const throttleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastQuietAt = useRef(0);
+  const scheduleQuietRefresh = useCallback(() => {
+    if (!activeRef.current || throttleTimer.current !== null) return;
+    const wait = Math.max(0, 1_000 - (Date.now() - lastQuietAt.current));
+    throttleTimer.current = setTimeout(() => {
+      throttleTimer.current = null;
+      if (!mounted.current || !activeRef.current) return;
+      lastQuietAt.current = Date.now();
+      load(runId, true);
+    }, wait);
+  }, [load, runId]);
+
+  useEffect(
+    () => () => {
+      if (throttleTimer.current !== null) {
+        clearTimeout(throttleTimer.current);
+        throttleTimer.current = null;
+      }
+    },
+    [runId],
+  );
+
+  const onRealtime = useCallback(
+    (payload: unknown) => {
+      if (!activeRef.current || isLiveProgressPayload(payload)) return;
+      scheduleQuietRefresh();
+    },
+    [scheduleQuietRefresh],
+  );
+  useRealtime(XCODE_CHANNEL, onRealtime);
+
+  const prevConnection = useRef(connection);
+  useEffect(() => {
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected" && activeRef.current) {
+      load(runId, true);
+    }
+  }, [connection, load, runId]);
 
   if (loading && !run) {
     return (
@@ -142,6 +223,19 @@ export function RunDetailPanel({
           <Skeleton className="h-6 w-2/3" />
           <Skeleton className="h-10 w-full" />
           <Skeleton className="h-40 w-full" />
+        </div>
+      </Shell>
+    );
+  }
+
+  if (!run && fetchError !== null) {
+    return (
+      <Shell onClose={onClose} showBack={showBack} closable={closable} title="Could not load run">
+        <div className="flex flex-col items-start gap-3 p-4">
+          <p className="text-sm text-muted-foreground">{fetchError}</p>
+          <Button size="sm" variant="outline" onClick={() => load(runId)}>
+            Retry
+          </Button>
         </div>
       </Shell>
     );
@@ -158,10 +252,6 @@ export function RunDetailPanel({
   }
 
   const failedTests = tests.filter((test) => test.status === "failed");
-  const elapsed =
-    run.status === "running"
-      ? Math.max(0, now - run.startedAt)
-      : run.durationMs;
 
   return (
     <Shell onClose={onClose} showBack={showBack} closable={closable} title={runTitle(run)}>
@@ -181,9 +271,7 @@ export function RunDetailPanel({
                 {statusLabel(run.status)}
               </span>
             </span>
-            <span className="text-sm tabular-nums text-muted-foreground">
-              {run.status === "finishing" ? "finishing…" : formatDuration(elapsed)}
-            </span>
+            <DetailElapsed run={run} />
           </div>
 
           {run.status === "running" ? (
@@ -214,7 +302,11 @@ export function RunDetailPanel({
         </header>
 
         <Tabs
-          defaultValue={failedTests.length ? "tests" : "issues"}
+          value={tab}
+          onValueChange={(next) => {
+            setUserPickedTab(true);
+            setTab(next as "issues" | "tests" | "command");
+          }}
           className="flex min-h-0 flex-1 flex-col"
         >
           <TabsList className="mx-4 mt-3 self-start">
@@ -240,7 +332,7 @@ export function RunDetailPanel({
           <div className="min-h-0 flex-1 overflow-y-auto">
             <div className="max-w-3xl px-4 pb-4 pt-3">
               <TabsContent value="issues" className="mt-0">
-                <IssuesTab findings={findings} run={run} />
+                <IssuesTab findings={findings} run={run} fileHostId={fileHostId} />
               </TabsContent>
               <TabsContent value="tests" className="mt-0">
                 <TestsTab tests={tests} run={run} />
@@ -253,6 +345,19 @@ export function RunDetailPanel({
         </Tabs>
       </div>
     </Shell>
+  );
+}
+
+function DetailElapsed({ run }: { run: DetailRun }) {
+  const now = useNow(run.status === "running");
+  const elapsed =
+    run.status === "running"
+      ? Math.max(0, now - run.startedAt)
+      : run.durationMs;
+  return (
+    <span className="text-sm tabular-nums text-muted-foreground">
+      {run.status === "finishing" ? "finishing…" : formatDuration(elapsed)}
+    </span>
   );
 }
 
@@ -302,7 +407,15 @@ function Field({ label, value }: { label: string; value: string }) {
   );
 }
 
-function IssuesTab({ findings, run }: { findings: Finding[]; run: DetailRun }) {
+function IssuesTab({
+  findings,
+  run,
+  fileHostId,
+}: {
+  findings: Finding[];
+  run: DetailRun;
+  fileHostId: string | null;
+}) {
   if (findings.length === 0) {
     const hasCounts = run.errorCount > 0 || run.warningCount > 0;
     if (!hasCounts) {
@@ -316,7 +429,8 @@ function IssuesTab({ findings, run }: { findings: Finding[]; run: DetailRun }) {
     }
     return (
       <p className="text-sm text-muted-foreground">
-        Xcode counted {run.errorCount} error(s) and {run.warningCount} warning(s),
+        Xcode counted {run.errorCount} error{run.errorCount === 1 ? "" : "s"} and{" "}
+        {run.warningCount} warning{run.warningCount === 1 ? "" : "s"},
         but the messages live in a result bundle this run did not produce.
         Builds made through{" "}
         <code className="rounded bg-muted px-1 py-0.5 text-xs">bb xcode run</code>{" "}
@@ -329,6 +443,10 @@ function IssuesTab({ findings, run }: { findings: Finding[]; run: DetailRun }) {
     <ul className="flex flex-col gap-2" role="list">
       {findings.map((finding, index) => {
         const location = formatLocation(finding.filePath, finding.line);
+        const safePath = isSafePosixHostPath(finding.filePath)
+          ? finding.filePath
+          : null;
+        const canLink = Boolean(location && fileHostId && safePath);
         return (
           <li
             key={`${finding.filePath ?? "?"}:${finding.line ?? 0}:${index}`}
@@ -341,7 +459,28 @@ function IssuesTab({ findings, run }: { findings: Finding[]; run: DetailRun }) {
               >
                 {finding.severity}
               </span>
-              {location ? <span className="truncate">{location}</span> : null}
+              {location ? (
+                canLink ? (
+                  <FileLink
+                    target={{
+                      kind: "host",
+                      hostId: fileHostId!,
+                      path: safePath!,
+                    }}
+                    location={
+                      isSafeLineNumber(finding.line)
+                        ? { kind: "line", line: finding.line, column: null }
+                        : null
+                    }
+                    title={safePath!}
+                    className="truncate font-mono underline-offset-2 hover:text-foreground hover:underline"
+                  >
+                    {location}
+                  </FileLink>
+                ) : (
+                  <span className="truncate font-mono">{location}</span>
+                )
+              ) : null}
               {finding.target ? (
                 <span className="truncate">{finding.target}</span>
               ) : null}
@@ -449,9 +588,27 @@ function CommandTab({ run }: { run: DetailRun }) {
         ))}
       </dl>
       {run.cmdline ? (
-        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-muted p-2.5 text-xs">
-          {run.cmdline}
-        </pre>
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground">Command line</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 gap-1 px-2 text-xs"
+              onClick={() => {
+                void experimental_copyToClipboard({ text: run.cmdline! }).then((copied) => {
+                  if (copied) toast.success("Copied command");
+                });
+              }}
+            >
+              <Icon name="Copy" className="size-3" aria-hidden />
+              Copy
+            </Button>
+          </div>
+          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-muted p-2.5 text-xs">
+            {run.cmdline}
+          </pre>
+        </div>
       ) : null}
     </div>
   );

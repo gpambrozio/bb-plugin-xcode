@@ -111,7 +111,7 @@ export interface MachineIO {
     signal?: AbortSignal,
   ): Promise<RootManifests[]>;
   listBundles(roots: readonly string[], claimed: readonly string[]): Promise<BundleListing>;
-  parseBundle(path: string): Promise<ParsedBundle>;
+  parseBundle(path: string, signal?: AbortSignal): Promise<ParsedBundle>;
 }
 
 /** The machine running bb. */
@@ -123,8 +123,10 @@ export class LocalMachine implements MachineIO {
     private readonly deps: {
       dataDir: string;
       /** xcresulttool, resolved once and shared with the overview. */
-      resolveTool(): Promise<string | null>;
+      resolveTool(signal?: AbortSignal): Promise<string | null>;
       observer?: ProcessObserver;
+      /** Oldest manifest entry worth folding (matches retention cutoff). */
+      notBefore?: () => number | null;
     },
   ) {
     this.observer = deps.observer ?? new ProcessObserver();
@@ -159,26 +161,47 @@ export class LocalMachine implements MachineIO {
     return found;
   }
 
-  /** Reads every manifest every time, as this machine always has. */
   async readManifests(
     roots: ReadonlyArray<{ path: string; ifModifiedSince: number | null }>,
     signal?: AbortSignal,
   ): Promise<RootManifests[]> {
+    const notBefore = this.deps.notBefore?.() ?? null;
     const out: RootManifests[] = [];
-    for (const { path: root } of roots) {
+    for (const { path: root, ifModifiedSince } of roots) {
       if (signal?.aborted) break;
-      const domains: RootManifests["domains"] = [];
+      const files: Array<{ kind: "build" | "test"; path: string; mtimeMs: number }> = [];
       for (const domain of LOG_DOMAINS) {
         const manifestPath = join(root, "Logs", domain.dir, "LogStoreManifest.plist");
+        const info = await stat(manifestPath).catch(() => null);
+        if (info?.isFile()) {
+          files.push({ kind: domain.kind, path: manifestPath, mtimeMs: info.mtimeMs });
+        }
+      }
+      const workspace = await this.workspaceOf(root);
+      const newest = Math.max(0, ...files.map((file) => file.mtimeMs));
+      if (ifModifiedSince !== null && files.length > 0 && newest <= ifModifiedSince) {
+        out.push({ root, workspace, domains: [] });
+        continue;
+      }
+      const domains: RootManifests["domains"] = [];
+      let unread = false;
+      for (const file of files) {
+        if (signal?.aborted) break;
         let xml: string;
         try {
-          xml = await readTextFileBounded(manifestPath, MAX_LOG_MANIFEST_BYTES);
+          xml = await readTextFileBounded(file.path, MAX_LOG_MANIFEST_BYTES);
         } catch {
+          unread = true;
           continue;
         }
-        domains.push({ kind: domain.kind, mtimeMs: null, entries: parseManifest(xml) });
+        const entries = parseManifest(xml).filter(
+          (entry) =>
+            notBefore === null || entry.startedAt === null || entry.startedAt >= notBefore,
+        );
+        domains.push({ kind: file.kind, mtimeMs: file.mtimeMs, entries });
       }
-      out.push({ root, workspace: await this.workspaceOf(root), domains });
+      if (unread) for (const domain of domains) domain.mtimeMs = null;
+      out.push({ root, workspace, domains });
     }
     return out;
   }
@@ -189,17 +212,30 @@ export class LocalMachine implements MachineIO {
     for (const root of roots) {
       for (const bundle of await findTestResultBundles(root)) candidates.add(bundle);
     }
+    const list = [...candidates];
     const finalized = new Set<string>();
-    for (const bundle of candidates) {
-      if (await isFinalized(bundle)) finalized.add(bundle);
+    const CONCURRENCY = 32;
+    for (let i = 0; i < list.length; i += CONCURRENCY) {
+      const slice = list.slice(i, i + CONCURRENCY);
+      const flags = await Promise.all(slice.map((bundle) => isFinalized(bundle)));
+      for (let j = 0; j < slice.length; j += 1) {
+        if (flags[j]) finalized.add(slice[j]!);
+      }
     }
-    return { candidates: [...candidates], finalized };
+    return { candidates: list, finalized };
   }
 
-  async parseBundle(path: string): Promise<ParsedBundle> {
-    const tool = await this.deps.resolveTool();
+  async parseBundle(path: string, signal?: AbortSignal): Promise<ParsedBundle> {
+    if (signal?.aborted) return { status: "empty" };
+    const tool = await this.deps.resolveTool(signal);
+    if (signal?.aborted) return { status: "empty" };
     if (!tool) return { status: "unavailable", reason: "xcresulttool was not found." };
-    return parseBundleWith(tool, path, xcresultJson);
+    return parseBundleWith(
+      tool,
+      path,
+      (toolPath, args) => xcresultJson(toolPath, args, signal),
+      signal,
+    );
   }
 
   private async workspaceOf(root: string): Promise<string | null> {
@@ -226,15 +262,21 @@ export async function parseBundleWith(
   tool: string,
   path: string,
   query: (tool: string, args: readonly string[]) => Promise<unknown | null>,
+  signal?: AbortSignal,
 ): Promise<ParsedBundle> {
-  const build = parseBuildResults(await query(tool, ["get", "build-results", "--path", path]));
-  const summary = parseTestSummary(
-    await query(tool, ["get", "test-results", "summary", "--path", path]),
-  );
+  if (signal?.aborted) return { status: "empty" };
+  const [rawBuild, rawSummary] = await Promise.all([
+    query(tool, ["get", "build-results", "--path", path]),
+    query(tool, ["get", "test-results", "summary", "--path", path]),
+  ]);
+  if (signal?.aborted) return { status: "empty" };
+  const build = parseBuildResults(rawBuild);
+  const summary = parseTestSummary(rawSummary);
   if (!build && !summary) return { status: "empty" };
   const tests =
     summary && summary.total > 0
       ? parseTestNodes(await query(tool, ["get", "test-results", "tests", "--path", path]))
       : [];
+  if (signal?.aborted) return { status: "empty" };
   return { status: "ok", build, summary, tests };
 }

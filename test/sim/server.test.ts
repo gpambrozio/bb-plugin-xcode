@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import BetterSqlite3 from "better-sqlite3";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installSimulators, rpcContract, type SimulatorHost } from "../../src/sim/wire.js";
@@ -8,6 +8,7 @@ import { createFakePluginHost, RPC_NAME_PATTERN, type Harness } from "./fake-plu
 import { SETTINGS_DESCRIPTORS as SIM_SETTINGS } from "../../src/sim/settings.js";
 import { CLI_COMMANDS as SIM_VERBS } from "../../src/sim/cli.js";
 import { MIGRATIONS, prepareConnection } from "../../src/sim/store.js";
+import { resolveScope } from "../../src/sim/scope.js";
 
 /**
  * The tracker half, as this test needs it.
@@ -40,7 +41,16 @@ function simulatorHost(bb: unknown): SimulatorHost {
     bootedSimulators: () => [],
   };
 }
-import { getLook, insertLook, listLooks, parseLookMeta, parseSidecar } from "../../src/sim/frames.js";
+import {
+  getBaseline,
+  getIdentityBaselines,
+  getLook,
+  insertLook,
+  listLooks,
+  parseLookMeta,
+  parseSidecar,
+  setBaseline,
+} from "../../src/sim/frames.js";
 
 const SIMCTL_EMPTY = JSON.stringify({ devices: {} });
 
@@ -152,6 +162,7 @@ describe("registrations", () => {
       { method: "GET", path: "/presence", auth: "local" },
       { method: "GET", path: "/stream", auth: "local" },
       { method: "GET", path: "/image", auth: "local" },
+      { method: "GET", path: "/recording", auth: "local" },
     ]);
     // Registered only when `allowAgentCapture` is on. A captured frame is sent
     // to the model provider, and a setting that turns that off has to actually
@@ -183,6 +194,32 @@ describe("registrations", () => {
     for (const route of harness.registrations.httpRoutes) {
       expect(route.auth).toBe("local");
     }
+  });
+
+  it("serves valid MP4 recordings via GET /recording and rejects bad ids or symlinks", async () => {
+    const harness = await load();
+    expect((await harness.fetchHttp("GET", "/recording?id=../etc/passwd")).status).toBe(404);
+    expect((await harness.fetchHttp("GET", "/recording?id=rec_0123456789abcdef")).status).toBe(404);
+
+    const recDir = join(harness.dbPath, "..", "recordings");
+    mkdirSync(recDir, { recursive: true });
+    const mp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    writeFileSync(join(recDir, "rec_0123456789abcdef.mp4"), mp4);
+    const outside = join(harness.dbPath, "..", "outside.mp4");
+    writeFileSync(outside, mp4);
+    symlinkSync(outside, join(recDir, "rec_fedcba9876543210.mp4"));
+
+    // Symlinked file inside recordings dir is refused.
+    expect((await harness.fetchHttp("GET", "/recording?id=rec_fedcba9876543210")).status).toBe(404);
+
+    // Real file streams with strict download headers.
+    const ok = await harness.fetchHttp("GET", "/recording?id=rec_0123456789abcdef");
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("video/mp4");
+    expect(ok.headers.get("cache-control")).toBe("no-store");
+    expect(ok.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(ok.headers.get("content-disposition")).toContain("attachment; filename=");
+    expect(Buffer.from(await ok.arrayBuffer())).toEqual(mp4);
   });
 });
 
@@ -251,7 +288,7 @@ describe("the CLI", () => {
 
     const unknown = await harness.runCli(["frobnicate"]);
     expect(unknown.exitCode).toBe(2);
-    expect(unknown.stderr).toContain('Unknown command "frobnicate"');
+    expect(unknown.stderr).toMatch(/unknown command ['"]frobnicate['"]/i);
   });
 
   it("reports a simctl failure rather than an empty device list", async () => {
@@ -402,6 +439,292 @@ describe("server-side destructive authorization", () => {
     ).rejects.toThrow(/not confirmed/);
     expect(getLook(harness.db, "lk_keep")).not.toBeNull();
   });
+
+  it("rejects dangling symlink --out paths escaping the checkout before prompting", async () => {
+    const base = mkdtempSync(join(tmpdir(), "xcsim-shot-symlink-"));
+    const checkout = join(base, "checkout");
+    const outside = join(base, "outside");
+    mkdirSync(checkout, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(join(outside, "escaped.jpg"), join(checkout, "escape.jpg"));
+    symlinkSync(join(outside, "nonexistent_dir"), join(checkout, "dangling_cwd"));
+    const prompts: unknown[] = [];
+    try {
+      const harness = await load({
+        settings: { allowAgentCapture: true },
+        requestInput: async (req) => {
+          prompts.push(req);
+          return { outcome: "submitted", value: true };
+        },
+        sdk: {
+          ...sdkStubs(),
+          projects: {
+            list: async () => [
+              {
+                id: "proj_1",
+                name: "Demo",
+                kind: "standard",
+                gitRemoteUrl: null,
+                createdAt: 0,
+                updatedAt: 0,
+                sources: [
+                  {
+                    id: "src_1",
+                    isDefault: true,
+                    hostId: "host_1",
+                    path: checkout,
+                    type: "local_path",
+                    projectId: "proj_1",
+                    createdAt: 0,
+                    updatedAt: 0,
+                  },
+                ],
+              },
+            ],
+          },
+          environments: { get: async () => ({ id: "env_1", path: checkout, hostId: "host_1" }) },
+        },
+      });
+      const result = await harness.runCli(["shot", "--out", "escape.jpg"], {
+        cwd: checkout,
+        threadId: "th_1",
+        projectId: "proj_1",
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("resolves through a path outside");
+
+      const danglingCwd = await harness.runCli(["shot", "--out", "pwn.jpg"], {
+        cwd: join(checkout, "dangling_cwd"),
+        threadId: "th_1",
+        projectId: "proj_1",
+      });
+      expect(danglingCwd.exitCode).toBe(1);
+      expect(danglingCwd.stderr).toContain("resolves through a path outside");
+      expect(prompts).toHaveLength(0);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("does not mutate baselines or write onboarding files from raw RPC without host confirmation", async () => {
+    const harness = await load();
+    for (const statement of MIGRATIONS) harness.db.exec(statement);
+    const scope = await resolveScope({ checkoutPath: "/tmp/demo", projectPath: null, projectId: "proj_1" });
+    insertLook(harness.db, {
+      id: "lk_base",
+      projectId: "proj_1",
+      scopeKey: scope.scopeKey,
+      kind: "stills",
+      status: "ok",
+      commitSha: "abc1234",
+      branch: "main",
+      deviceKey: "device",
+      deviceUdid: null,
+      deviceName: null,
+      osVersion: null,
+      scale: null,
+      startedAt: 1,
+    });
+
+    await expect(
+      harness.callRpc("stillsAcceptIdentity", {
+        lookId: "lk_base",
+        identity: "preview:Home.png",
+        threadId: "th_1",
+        projectId: "proj_1",
+      }),
+    ).rejects.toThrow(/not confirmed/);
+    expect(getIdentityBaselines(harness.db, scope.scopeKey, "device").size).toBe(0);
+
+    await expect(
+      harness.callRpc("baselineSet", { lookId: "lk_base", threadId: "th_1", projectId: "proj_1" }),
+    ).rejects.toThrow(/not confirmed/);
+
+    await expect(
+      harness.callRpc("baselineClear", { threadId: "th_1", projectId: "proj_1" }),
+    ).rejects.toThrow(/not confirmed/);
+
+    const onboarded = (await harness.callRpc("onboardApply", {
+      threadId: "th_1",
+      projectId: "proj_1",
+    })) as { written: string[]; error: string | null };
+    expect(onboarded.written).toEqual([]);
+    expect(onboarded.error).toMatch(/not confirmed/);
+  });
+
+  it("binds baseline mutations and onboarding writes to the confirmed project scope and supports sidebar fallback", async () => {
+    const base = mkdtempSync(join(tmpdir(), "xcsim-multiscope-"));
+    const projA = join(base, "projA");
+    const projB = join(base, "projB");
+    mkdirSync(projA, { recursive: true });
+    mkdirSync(projB, { recursive: true });
+    writeFileSync(join(projA, "README.md"), "A");
+    writeFileSync(join(projB, "README.md"), "B");
+    const prompts: Array<{ threadId?: string; title?: string; payload?: { facts?: string[] } }> = [];
+    try {
+      const harness = await load({
+        requestInput: async (req) => {
+          prompts.push(req as { threadId?: string; title?: string; payload?: { facts?: string[] } });
+          return { outcome: "submitted", value: true };
+        },
+        sdk: {
+          projects: {
+            list: async () => [
+              {
+                id: "proj_A",
+                name: "ProjA",
+                kind: "standard",
+                gitRemoteUrl: null,
+                createdAt: 0,
+                updatedAt: 0,
+                sources: [
+                  {
+                    id: "src_A",
+                    isDefault: true,
+                    hostId: "host_1",
+                    path: projA,
+                    type: "local_path",
+                    projectId: "proj_A",
+                    createdAt: 0,
+                    updatedAt: 0,
+                  },
+                ],
+              },
+              {
+                id: "proj_B",
+                name: "ProjB",
+                kind: "standard",
+                gitRemoteUrl: null,
+                createdAt: 0,
+                updatedAt: 0,
+                sources: [
+                  {
+                    id: "src_B",
+                    isDefault: true,
+                    hostId: "host_1",
+                    path: projB,
+                    type: "local_path",
+                    projectId: "proj_B",
+                    createdAt: 0,
+                    updatedAt: 0,
+                  },
+                ],
+              },
+            ],
+          },
+          threads: {
+            get: async ({ threadId }: { threadId: string }) =>
+              threadId === "th_B"
+                ? { id: "th_B", projectId: "proj_B", environmentId: null }
+                : { id: "th_A", projectId: "proj_A", environmentId: null },
+          },
+          environments: { get: async () => ({ id: "env_1", path: projA, hostId: "host_1" }) },
+          hosts: {
+            list: async () => [{ id: "host_1", name: "This Mac" }],
+            pathsExist: async () => ({ existence: {} }),
+          },
+          files: {
+            write: async () => ({ outcome: "written" }),
+          },
+        },
+      });
+      for (const statement of MIGRATIONS) harness.db.exec(statement);
+      const scopeA = await resolveScope({ checkoutPath: projA, projectPath: null, projectId: "proj_A" });
+      const scopeB = await resolveScope({ checkoutPath: projB, projectPath: null, projectId: "proj_B" });
+
+      insertLook(harness.db, {
+        id: "lk_A1",
+        projectId: "proj_A",
+        scopeKey: scopeA.scopeKey,
+        kind: "stills",
+        status: "ok",
+        commitSha: "aaaaaaa",
+        branch: "main",
+        deviceKey: "device",
+        deviceUdid: null,
+        deviceName: null,
+        osVersion: null,
+        scale: null,
+        startedAt: 1,
+      });
+      insertLook(harness.db, {
+        id: "lk_B1",
+        projectId: "proj_B",
+        scopeKey: scopeB.scopeKey,
+        kind: "stills",
+        status: "ok",
+        commitSha: "bbbbbbb",
+        branch: "main",
+        deviceKey: "device",
+        deviceUdid: null,
+        deviceName: null,
+        osVersion: null,
+        scale: null,
+        startedAt: 2,
+      });
+      setBaseline(harness.db, scopeA.scopeKey, "device", "lk_A1", "user", 10);
+      setBaseline(harness.db, scopeB.scopeKey, "device", "lk_B1", "user", 20);
+
+      // Cross-project lookId in baselineSet / stillsAcceptIdentity is refused without prompting.
+      expect(
+        await harness.callRpc("baselineSet", { lookId: "lk_A1", threadId: "th_B", projectId: "proj_B" }),
+      ).toEqual({ ok: false, replaced: null });
+      expect(
+        await harness.callRpc("stillsAcceptIdentity", {
+          lookId: "lk_A1",
+          identity: "preview:Login.png",
+          threadId: "th_B",
+          projectId: "proj_B",
+        }),
+      ).toEqual({ ok: false });
+      expect(prompts).toHaveLength(0);
+
+      // Clearing baseline for proj_B clears proj_B and leaves proj_A intact.
+      expect(await harness.callRpc("baselineClear", { threadId: "th_B", projectId: "proj_B" })).toEqual({
+        ok: true,
+      });
+      expect(getBaseline(harness.db, scopeB.scopeKey, "device")).toBeNull();
+      expect(getBaseline(harness.db, scopeA.scopeKey, "device")?.lookId).toBe("lk_A1");
+      expect(prompts.at(-1)?.payload?.facts?.[0]).toContain(projB);
+
+      // Sidebar calls (no threadId / projectId) still find the last active thread for the look's project,
+      // including deep-linked looks from a non-first project (proj_B).
+      harness.emitThreadEvent("thread.active", { thread: { id: "th_A", projectId: "proj_A" } });
+      harness.emitThreadEvent("thread.active", { thread: { id: "th_B", projectId: "proj_B" } });
+      expect(await harness.callRpc("baselineSet", { lookId: "lk_A1" })).toEqual({
+        ok: true,
+        replaced: "aaaaaaa",
+      });
+      expect(prompts.at(-1)?.threadId).toBe("th_A");
+
+      expect(await harness.callRpc("baselineSet", { lookId: "lk_B1" })).toEqual({
+        ok: true,
+        replaced: null,
+      });
+      expect(prompts.at(-1)?.threadId).toBe("th_B");
+      expect(
+        await harness.callRpc("stillsAcceptIdentity", {
+          lookId: "lk_B1",
+          identity: "preview:Settings.png",
+        }),
+      ).toEqual({ ok: true });
+      expect(prompts.at(-1)?.threadId).toBe("th_B");
+      expect(getIdentityBaselines(harness.db, scopeB.scopeKey, "device").get("preview:Settings.png")?.lookId).toBe(
+        "lk_B1",
+      );
+
+      // onboardApply confirms against proj_B, never proj_A.
+      const onboarded = (await harness.callRpc("onboardApply", {
+        threadId: "th_B",
+        projectId: "proj_B",
+      })) as { written: string[]; error: string | null };
+      expect(onboarded.error).toBeNull();
+      expect(prompts.at(-1)?.threadId).toBe("th_B");
+      expect(prompts.at(-1)?.payload?.facts?.[0]).toContain(projB);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("the gear menu's allowlist, at the RPC boundary", () => {
@@ -438,6 +761,23 @@ describe("the gear menu's allowlist, at the RPC boundary", () => {
       value: true,
     })) as { options: Array<{ key: string; value: boolean }> };
     expect(result.options.find((option) => option.key === "showDeviceChrome")?.value).toBe(true);
+  });
+
+  it("publishes realtime updates immediately when postChangedPreviews or showDeviceChrome changes", async () => {
+    const harness = await load();
+    harness.signals.length = 0;
+
+    await harness.setSettings({ postChangedPreviews: false });
+    await harness.setSettings({ showDeviceChrome: true });
+
+    // Publish is coalesced onto PUBLISH_FLOOR_MS (300ms) in src/sim/wire.ts.
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    const kinds = harness.signals
+      .filter((entry) => entry.channel === "simulator-changed")
+      .map((entry) => (entry.payload as { kind?: string })?.kind);
+    expect(kinds).toContain("look");
+    expect(kinds).toContain("live");
   });
 });
 

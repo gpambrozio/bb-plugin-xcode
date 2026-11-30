@@ -23,6 +23,7 @@ import { FilmStrip } from "./FilmStrip";
 import { Onboarding } from "./Onboarding";
 import { Doctor } from "./Doctor";
 import { useLive } from "./useLive";
+import { runStartRecording, runStopRecording } from "./live-actions";
 import { isOnboarded, useStills } from "./useStills";
 import { PANEL_PATH } from "./route";
 import type { Step } from "../../src/sim/steps.js";
@@ -33,7 +34,14 @@ export function parseStillsPath(subPath: string): { lookId?: string; identity?: 
   if (rest === "") return {};
   const slash = rest.indexOf("/");
   if (slash === -1) return { lookId: rest };
-  return { lookId: rest.slice(0, slash), identity: decodeURIComponent(rest.slice(slash + 1)) };
+  const rawIdentity = rest.slice(slash + 1);
+  let identity = rawIdentity;
+  try {
+    identity = decodeURIComponent(rawIdentity);
+  } catch {
+    // Malformed percent-encoding falls back to the literal slice.
+  }
+  return { lookId: rest.slice(0, slash), identity };
 }
 
 export function SimulatorsPanel({ subPath }: { subPath: string }) {
@@ -77,7 +85,12 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
     <LivePanel
       state={live.state}
       devices={live.devices}
-      onStart={(device) => void live.start(device)}
+      onStart={(device) =>
+        live.start(device).catch((error: unknown) => {
+          toast.error(error instanceof Error ? error.message : String(error));
+        })
+      }
+      onReattach={live.start}
       onRefresh={live.refresh}
       onStall={live.reportStall}
       onAlive={live.reportAlive}
@@ -90,6 +103,7 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
           <ControlBar
             state={live.state}
             busy={busy}
+            recording={live.recording}
             onStep={onStep}
             onCapture={() => {
               setBusy(true);
@@ -100,18 +114,30 @@ function LiveRoute({ go }: { go: (next: string) => void }) {
                 })
                 .finally(() => setBusy(false));
             }}
+            onStartRecording={() => runStartRecording(live, setBusy)}
+            onStopRecording={() => runStopRecording(live, setBusy)}
             shutdownEnds={null}
             onShutdown={() => {
               const udid = live.state?.device?.udid;
               if (udid === undefined) return;
               setBusy(true);
-              void live.shutdown(udid).finally(() => setBusy(false));
+              void live
+                .shutdown(udid)
+                .catch((error: unknown) => {
+                  toast.error(error instanceof Error ? error.message : String(error));
+                })
+                .finally(() => setBusy(false));
             }}
             onErase={() => {
               const udid = live.state?.device?.udid;
               if (udid === undefined) return;
               setBusy(true);
-              void live.erase(udid).finally(() => setBusy(false));
+              void live
+                .erase(udid)
+                .catch((error: unknown) => {
+                  toast.error(error instanceof Error ? error.message : String(error));
+                })
+                .finally(() => setBusy(false));
             }}
           />
         )
@@ -125,11 +151,12 @@ function StillsRoute({ subPath, go }: { subPath: string; go: (next: string) => v
   const stills = useStills(lookId);
   const [busy, setBusy] = useState(false);
 
-  const guard = useCallback((work: Promise<unknown>) => {
+  const guard = useCallback(<T,>(work: Promise<T>): Promise<T | null> => {
     setBusy(true);
-    void work
+    return work
       .catch((error: unknown) => {
         toast.error(error instanceof Error ? error.message : String(error));
+        return null;
       })
       .finally(() => setBusy(false));
   }, []);
@@ -146,19 +173,27 @@ function StillsRoute({ subPath, go }: { subPath: string; go: (next: string) => v
   return (
     <StillsPanel
       summary={stills.summary}
-      isOnboarded={isOnboarded(stills.plan)}
+      isOnboarded={isOnboarded(stills.plan) || stills.summary?.lookId != null}
       onboarding={
         <Onboarding
           plan={stills.plan}
           busy={busy}
-          onApply={() => guard(stills.applyOnboarding())}
+          onRun={() => void guard(stills.run())}
+          onApply={async () => {
+            const result = await guard(stills.applyOnboarding());
+            return result?.written ?? null;
+          }}
           onChoose={() => {
             toast.message("Set the project path in this plugin's settings to switch project.");
           }}
         />
       }
       busy={busy}
-      baselineReplaces={null}
+      baselineReplaces={
+        stills.baseline?.lookId != null && stills.baseline.lookId !== stills.summary?.lookId
+          ? (stills.baseline.commitSha?.slice(0, 7) ?? stills.baseline.lookId)
+          : null
+      }
       onRun={() => guard(stills.run())}
       onSetBaseline={() => guard(stills.setBaseline())}
       onAcceptIdentity={(id) => guard(stills.acceptIdentity(id))}

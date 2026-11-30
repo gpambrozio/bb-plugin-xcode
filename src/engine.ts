@@ -554,7 +554,7 @@ export class Engine {
     // Hysteresis: only repeated absence moves a run to `finishing`, and the
     // end time is when the process was last SEEN — our detection grace is
     // never billed to the build.
-    for (const [key, entry] of [...this.live]) {
+    for (const [key, entry] of this.live) {
       if (entry.hostId !== hostId || seenKeys.has(key)) continue;
       entry.misses += 1;
       if (entry.misses < MISSES_BEFORE_FINISHING) continue;
@@ -684,6 +684,17 @@ export class Engine {
     run.status = "finishing";
     run.statusRank = RANK.observed;
     run.endedAt ??= Math.min(entry.lastSeenAt, now);
+    // An Xcode.app build-service action with a bundle still being written
+    // should not expire on the very same probe tick under load before the
+    // bundle sweep has had a chance to check it (mirrors `hydrate`).
+    if (
+      run.bundlePath !== null &&
+      isBuildServiceCommand(run.cmdline) &&
+      now - run.startedAt < MAX_ACTION_AGE_MS &&
+      this.producerAlive(run)
+    ) {
+      this.awaiting.set(run.id, now);
+    }
     this.store.updateRun(run);
     this.hooks.log(`run finishing: ${run.id}${why ? ` (${why})` : ""}`);
     return true;
@@ -1007,6 +1018,14 @@ export class Engine {
       // a failure (compile failed ⇒ the whole run failed) or when the run
       // really is a plain build.
       const isCompilePhaseOfTest = target.kind === "test" && domainKind === "build";
+      const prevErrorCount = target.errorCount;
+      const prevWarningCount = target.warningCount;
+      const prevAnalyzerCount = target.analyzerCount;
+      const prevScheme = target.scheme;
+      const prevRoot = target.root;
+      const prevContainer = target.container;
+      const prevThreadId = target.threadId;
+
       target.errorCount = Math.max(target.errorCount, entry.errorCount);
       target.warningCount = Math.max(target.warningCount, entry.warningCount);
       target.analyzerCount = Math.max(target.analyzerCount, entry.analyzerCount);
@@ -1054,6 +1073,7 @@ export class Engine {
       const tooEarly = stillAlive && verdict === null;
       if (!tooEarly) this.store.markSeen(key, now);
 
+      let verdictApplied = false;
       if (
         verdict &&
         VERDICT_STATUSES.has(verdict) &&
@@ -1067,9 +1087,22 @@ export class Engine {
         target.statusRank = RANK.logged;
         this.dropLive(target.id);
         this.hooks.log(`verdict from manifest: ${verdict} (${target.id})`);
+        verdictApplied = true;
       }
+
+      const mutated =
+        verdictApplied ||
+        target.errorCount !== prevErrorCount ||
+        target.warningCount !== prevWarningCount ||
+        target.analyzerCount !== prevAnalyzerCount ||
+        target.scheme !== prevScheme ||
+        target.root !== prevRoot ||
+        target.container !== prevContainer ||
+        target.threadId !== prevThreadId;
+
+      if (tooEarly && !mutated) return false;
       this.store.updateRun(target);
-      return true;
+      return mutated || !tooEarly;
     }
 
     // Standalone: nothing observed overlaps. Historical or IDE-origin.
@@ -1247,6 +1280,12 @@ export class Engine {
         target.id,
         classified.map((test) => ({ ...test, runId: target.id })),
       );
+      target.detailed = true;
+    } else if (tests && !build) {
+      target.testTotal = 0;
+      target.testFailed = 0;
+      target.testSkipped = tests.skipped;
+      target.destination ??= tests.destination;
       target.detailed = true;
     }
 

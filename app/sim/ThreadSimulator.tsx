@@ -15,11 +15,17 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import { experimental_useTabVisible, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { DevicePicker } from "./DevicePicker";
 import { PANEL_PATH } from "./route";
 import { LivePanel } from "./LivePanel";
 import { ControlBar } from "./ControlBar";
+import {
+  runRemoteBoot,
+  runRemoteCapture,
+  runStartRecording,
+  runStopRecording,
+} from "./live-actions";
 import { useLive } from "./useLive";
 import type { rpcContract } from "../../src/sim/contract.js";
 import type { Step } from "../../src/sim/steps.js";
@@ -41,6 +47,7 @@ interface PickResult {
 export function ThreadSimulator({ threadId }: { threadId: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
+  const tabVisible = experimental_useTabVisible();
   const live = useLive();
   const [pick, setPick] = useState<PickResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -69,9 +76,9 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
     };
   }, [rpc, threadId]);
 
-  // Start the guess, once, and only when nothing else is already mirroring.
+  // Start the guess, once, and only when this tab is visible and nothing else is already mirroring.
   useEffect(() => {
-    if (started || pick?.device == null) return;
+    if (!tabVisible || started || pick?.device == null) return;
     if (live.state?.device != null) {
       setStarted(true);
       return;
@@ -80,7 +87,7 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
     void live.start(pick.device.udid).catch((error: unknown) => {
       toast.error(error instanceof Error ? error.message : String(error));
     });
-  }, [pick, live, started]);
+  }, [pick, live, started, tabVisible]);
 
   const onStep = useCallback(
     (step: Step) => {
@@ -118,11 +125,13 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
           ) : null}
         </div>
 
-        {(live.devices?.devices.length ?? 0) > 0 ? (
+        {(live.devices?.devices.length ?? 0) > 0 || (live.devices?.remoteMachines?.length ?? 0) > 0 ? (
           <DevicePicker
             devices={live.devices}
             liveUdid={current?.udid ?? null}
             onPick={switchTo}
+            onRemoteCapture={(hostId, udid) => runRemoteCapture(live, hostId, udid)}
+            onRemoteBoot={(hostId, udid) => runRemoteBoot(live, hostId, udid)}
             label="Change"
           />
         ) : null}
@@ -131,7 +140,13 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
       <LivePanel
         state={live.state}
         devices={live.devices}
-        onStart={(device) => void live.start(device)}
+        tabVisible={tabVisible}
+        onStart={(device) =>
+          live.start(device).catch((error: unknown) => {
+            toast.error(error instanceof Error ? error.message : String(error));
+          })
+        }
+        onReattach={live.start}
         onRefresh={live.refresh}
         onStall={live.reportStall}
         onAlive={live.reportAlive}
@@ -146,6 +161,7 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
             <ControlBar
               state={live.state}
               busy={busy}
+              recording={live.recording}
               onStep={onStep}
               onCapture={() => {
                 setBusy(true);
@@ -156,18 +172,30 @@ export function ThreadSimulator({ threadId }: { threadId: string }) {
                   })
                   .finally(() => setBusy(false));
               }}
+              onStartRecording={() => runStartRecording(live, setBusy)}
+              onStopRecording={() => runStopRecording(live, setBusy)}
               shutdownEnds={null}
               onShutdown={() => {
                 const udid = live.state?.device?.udid;
                 if (udid === undefined) return;
                 setBusy(true);
-                void live.shutdown(udid).finally(() => setBusy(false));
+                void live
+                  .shutdown(udid)
+                  .catch((error: unknown) => {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => setBusy(false));
               }}
               onErase={() => {
                 const udid = live.state?.device?.udid;
                 if (udid === undefined) return;
                 setBusy(true);
-                void live.erase(udid).finally(() => setBusy(false));
+                void live
+                  .erase(udid)
+                  .catch((error: unknown) => {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => setBusy(false));
               }}
             />
           )

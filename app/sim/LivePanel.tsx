@@ -16,13 +16,14 @@
  * part only in the browsers that felt like it — which is how "The stream
  * stopped" ended up over a video that was playing.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { liveVeil, metaLine, TONE_CLASS } from "./copy";
 import type { Action } from "./copy";
 import {
   contentRect,
+  crosshairStyle,
   keyStep,
   PINCH_IDLE_END_MS,
   PINCH_INITIAL_SPREAD,
@@ -37,7 +38,13 @@ import { streamHudText, streamViewerId } from "./stream-telemetry";
 import type { StreamEvent } from "./touch-channel";
 import { useStream } from "./useStream";
 import { RetryBudget } from "./reconnect-policy";
-import { submitLiveStreamSample, type DeviceList, type LiveState } from "./useLive";
+import {
+  clearLivePanelVisibility,
+  submitLiveStreamSample,
+  syncLivePanelVisibility,
+  type DeviceList,
+  type LiveState,
+} from "./useLive";
 import type { Step } from "../../src/sim/steps.js";
 import type { LiveStreamSample } from "../../src/sim/contract.js";
 
@@ -55,7 +62,7 @@ const STALL_AFTER_MS = 12_000;
 export interface LivePanelProps {
   state: LiveState | null;
   devices: DeviceList | null;
-  onStart: (device?: string) => void;
+  onStart: (device?: string) => void | Promise<unknown>;
   onRefresh: () => void;
   onStall: () => void;
   /** Frames resumed after a stall; the server can take the sentence back. */
@@ -68,6 +75,10 @@ export interface LivePanelProps {
   belowMeta?: React.ReactNode;
   /** Rendered along the bottom edge. */
   controls?: React.ReactNode;
+  /** False when hosted in a hidden thread side-panel tab; pauses stream & reattach. */
+  tabVisible?: boolean;
+  /** Raw rejecting start promise used for automatic parked-host reattach. */
+  onReattach?: (udid: string) => Promise<unknown>;
 }
 
 export function LivePanel({
@@ -82,6 +93,8 @@ export function LivePanel({
   onInput,
   belowMeta,
   controls,
+  tabVisible = true,
+  onReattach,
 }: LivePanelProps) {
   const [streamFailed, setStreamFailed] = useState(false);
   const [manualRetry, setManualRetry] = useState(0);
@@ -146,6 +159,8 @@ export function LivePanel({
         onStreamRecovered={markStreamRecovered}
         manualRetry={manualRetry}
         onStats={onStreamStats}
+        tabVisible={tabVisible}
+        onReattach={onReattach ?? ((udid) => Promise.resolve(onStart(udid)))}
       />
 
       {meta !== null ? (
@@ -196,6 +211,8 @@ interface LiveFrameProps {
   manualRetry: number;
   /** Reports the rung and event-derived health for the meta line. */
   onStats: (source: StreamSource | null, telemetry: LiveStreamSample | null) => void;
+  tabVisible: boolean;
+  onReattach: (udid: string) => Promise<unknown>;
 }
 
 function LiveFrame({
@@ -210,6 +227,8 @@ function LiveFrame({
   onStreamRecovered,
   manualRetry,
   onStats,
+  tabVisible,
+  onReattach,
 }: LiveFrameProps) {
   const proxiedUrl = state?.streamUrl ?? null;
   const directUrl = state?.directStreamUrl ?? null;
@@ -221,7 +240,23 @@ function LiveFrame({
       ? { aspectRatio: `${screen.width} / ${screen.height}` }
       : undefined;
 
-  const visible = useDocumentVisible();
+  const documentVisible = useDocumentVisible();
+  const visible = documentVisible && tabVisible;
+  const panelTokenRef = useRef<symbol | null>(null);
+  panelTokenRef.current ??= Symbol("live-panel");
+  const onReattachRef = useRef(onReattach);
+  onReattachRef.current = onReattach;
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  useEffect(() => {
+    syncLivePanelVisibility(panelTokenRef.current!, state, visible, (udid) =>
+      onReattachRef.current(udid),
+    );
+  }, [state, visible]);
+  useEffect(() => {
+    const token = panelTokenRef.current!;
+    return () => clearLivePanelVisibility(token, stateRef.current);
+  }, []);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const viewerId = useRef<string | null>(null);
@@ -609,6 +644,8 @@ function LiveFrame({
         cancelAnimationFrame(acc.frame);
         acc.frame = 0;
       }
+      acc.dx = 0;
+      acc.dy = 0;
       endPinchRef.current();
     };
   }, [interactive]);
@@ -660,6 +697,48 @@ function LiveFrame({
     [crosshair, interactive, onStep],
   );
 
+  const hasCrosshair = crosshair !== null;
+  const [crosshairBoxes, setCrosshairBoxes] = useState<{
+    frame: { left: number; top: number; width: number; height: number };
+    canvas: { left: number; top: number; width: number; height: number };
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!hasCrosshair) {
+      setCrosshairBoxes(null);
+      return;
+    }
+    const frameNode = frameRef.current;
+    const canvasNode = canvasRef.current;
+    if (frameNode === null || canvasNode === null) {
+      setCrosshairBoxes(null);
+      return;
+    }
+    const measure = (): void => {
+      const f = frameNode.getBoundingClientRect();
+      const c = canvasNode.getBoundingClientRect();
+      setCrosshairBoxes({
+        frame: { left: f.left, top: f.top, width: f.width, height: f.height },
+        canvas: { left: c.left, top: c.top, width: c.width, height: c.height },
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(frameNode);
+    observer.observe(canvasNode);
+    return () => observer.disconnect();
+  }, [hasCrosshair, screen?.width, screen?.height]);
+
+  const crosshairPos =
+    crosshair === null
+      ? null
+      : crosshairStyle(
+          crosshairBoxes?.frame ?? null,
+          crosshairBoxes?.canvas ?? null,
+          screen,
+          crosshair,
+        );
+
   return (
     <div
       ref={frameRef}
@@ -692,11 +771,11 @@ function LiveFrame({
         />
       )}
 
-      {crosshair !== null ? (
+      {crosshairPos !== null ? (
         <span
           aria-hidden
           className="pointer-events-none absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-primary"
-          style={{ left: `${crosshair.x * 100}%`, top: `${crosshair.y * 100}%` }}
+          style={crosshairPos}
         />
       ) : null}
 

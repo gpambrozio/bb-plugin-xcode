@@ -15,27 +15,28 @@
  * bb server down. Every `bb.*` call that can outlive this load goes through
  * `safely`, and every fire-and-forget through `detach`.
  */
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { BbPluginApi, PluginCliCommand } from "@get-bb/plugin-sdk";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
+import { Readable } from "node:stream";
 
 import { rpcContract } from "./contract.js";
 import { CHANNEL } from "./channel.js";
 import { prepareConnection } from "./store.js";
 import { dataDirOf, framesRootOf, type Ctx, type ThreadScope } from "./context.js";
 import { FrameStore } from "./framestore.js";
-import { getFrame, getLook, linkThread, listVerdicts, totalBytes } from "./frames.js";
+import { getFrame, getLook, linkThread, listVerdicts, totalBytes, unlinkThread } from "./frames.js";
 import type { Db } from "./store.js";
 import { contentTypeOf } from "./image.js";
 import { FRAME_ID_PATTERN, LOOK_ID_PATTERN } from "./model.js";
 import { DeviceDriver } from "./devices.js";
 import { LiveService } from "./live.js";
 import { makeRpcHandlers } from "./rpc.js";
-import { makeCli } from "./cli.js";
+import { makeCli, makeCliCommands } from "./cli.js";
 import { normalizeSettings, type RawSettings, type Settings } from "./settings.js";
 import { defaultDeps, platformProbe, runPreflight, type Preflight } from "./preflight.js";
 import { resolveSimHostPath } from "./sim-host-sup.js";
-import { gitHead, resolveScope } from "./scope.js";
+import { gitHead, remoteScope, resolveScope } from "./scope.js";
 import { locateCheckout, describeCheckoutLocation, resolveServerHostId } from "./hostcheck.js";
 import { LeaseRegistry } from "./lease.js";
 import { DeviceQueue } from "./queue.js";
@@ -43,7 +44,11 @@ import { runAndCompare, summarizeLook } from "./stills-rpc.js";
 import { detectProject, findCandidates, shapeOf } from "./onboard.js";
 import { DetectCache } from "./detect-cache.js";
 import { deviceKey } from "./model.js";
-import { findDeviceByNameOrUdid, pickDefaultDevice } from "./devices.js";
+import {
+  findDeviceByNameOrUdid,
+  resolveOrCreateStillsDevice,
+  scaleForDevice,
+} from "./devices.js";
 import {
   GLOBAL_INSTRUCTIONS,
   makeCaptureTool,
@@ -52,6 +57,9 @@ import {
   makeStreamStatusTool,
 } from "./tools.js";
 import { LiveStreamStatsStore } from "./live-stream-stats.js";
+import { RECORDING_ID_PATTERN, RecordingManager } from "./recording.js";
+import { createRemoteSimBridge } from "./remote-sim.js";
+import type { HostCaller } from "../remote.js";
 import { applyPrune, planPrune, sweepLegacyStillsResults, sweepServeSimLogs } from "./prune.js";
 import { DEMO_TTL_MS, type DemoState } from "./demos.js";
 import { coalesce, detach, safely } from "./safe.js";
@@ -100,7 +108,7 @@ export interface SimulatorHost {
     onChange(handler: (next: RawSettings) => void): void;
   };
   /** Mounts the simulator verbs under `bb xcode sim <verb>`. */
-  mountCli(run: SimulatorCliRun): void;
+  mountCli(run: SimulatorCliRun, commands?: Record<string, PluginCliCommand>): void;
   /**
    * Adds this half's paragraph to the plugin's single instruction block.
    *
@@ -120,6 +128,8 @@ export interface SimulatorHost {
    * question the tracker half has been answering all along without being asked.
    */
   recentDestinations(limit: number): readonly RunDestination[];
+  /** Authenticated `bb.host` worker RPC client for enrolled remote Macs. */
+  hostClient?: HostCaller;
 }
 
 export type SimulatorCliRun = (
@@ -167,9 +177,11 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   // Probed on first use, not at load: the probes cost a few seconds of child
   // processes and nothing needs them until someone opens the doctor. Memoized
   // on the in-flight promise so two panels mounting together share one sweep.
-  // Two above `src/sim/`, so this is the plugin root either way — bundled at
-  // `dist/server.js` or evaluated from source.
-  const preflightDeps = defaultDeps(new URL("../../", import.meta.url).pathname);
+  // Derive the plugin root from `sim-host.mjs` (which always ships at root),
+  // so `serve-sim` and `odiff` resolve from both `dist/server.js` and source,
+  // including install paths containing spaces.
+  const simHost = resolveSimHostPath(import.meta.url);
+  const preflightDeps = defaultDeps(dirname(simHost.path));
   let preflight: Promise<Preflight> | null = null;
   const getPreflight = (): Promise<Preflight> => {
     preflight ??= runPreflight(preflightDeps);
@@ -203,7 +215,6 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   // ---------------------------------------------------------------------------
 
   const driver = new DeviceDriver();
-  const simHost = resolveSimHostPath(import.meta.url);
   log("info", `capture host at ${simHost.path}`);
   const live = new LiveService({
     driver,
@@ -221,6 +232,10 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     isMac: true,
     log,
     publish: () => publish("live"),
+    canParkCapture: () => !recordings.isRecording(),
+    onSessionEnded: (udid) => {
+      recordings.onDeviceStopped(udid, live.address());
+    },
   });
   // Viewer samples are generation-scoped and opportunistically pruned. This
   // store owns no timer and dies with this plugin generation.
@@ -259,7 +274,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   // Scope resolution, cached per thread
   // ---------------------------------------------------------------------------
 
-  const scopeCache = new Map<string, ThreadScope | null>();
+  const MAX_SCOPE_CACHE = 500;
+  const scopeCache = new Map<string, ThreadScope>();
 
   // Registered here rather than beside `settings.get()`, so it closes over
   // caches that already exist: a settings save can arrive at any time, and a
@@ -274,6 +290,12 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       detection.clear();
       scopeCache.clear();
       publish("look");
+    } else if (previous.postChangedPreviews !== settings.postChangedPreviews) {
+      // A toggled preview banner must update open threads immediately without reload.
+      publish("look");
+    }
+    if (previous.showDeviceChrome !== settings.showDeviceChrome) {
+      publish("live");
     }
   });
 
@@ -300,7 +322,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     if (cached !== undefined) return cached;
 
     const resolved = await resolveScopeFor(hints);
-    if (disposed) return resolved;
+    if (disposed || resolved === null) return resolved;
+    if (scopeCache.size >= MAX_SCOPE_CACHE) scopeCache.clear();
     scopeCache.set(cacheKey, resolved);
     return resolved;
   };
@@ -361,24 +384,29 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
         if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
       }
 
+      // Where the checkout lives matters for both scope resolution and Stills:
+      // when the checkout is on another Mac, never shell out to local `git`
+      // against a path that does not belong to this server's filesystem.
+      const hosts = await bb.sdk.hosts.list();
+      const summaries = hosts.map((host) => ({ id: host.id, name: host.name }));
+      const resolvedHostId = await resolveHostId();
+      const location = locateCheckout(resolvedHostId, hostId, summaries);
+      const checkoutElsewhere = describeCheckoutLocation(location);
+
       const projectPath =
         settings.projectPath === ""
           ? null
           : `${checkoutPath.replace(/\/+$/, "")}/${settings.projectPath.replace(/^\/+/, "")}`;
-      const scope = await resolveScope({ checkoutPath, projectPath, projectId });
-
-      // Where the checkout lives matters for Stills, which builds on the
-      // server's own filesystem. Live is unaffected: it needs no checkout.
-      const hosts = await bb.sdk.hosts.list();
-      const summaries = hosts.map((host) => ({ id: host.id, name: host.name }));
-      const resolvedHostId = await resolveHostId();
+      const scope =
+        location.kind === "other-host"
+          ? remoteScope({ checkoutPath, projectPath, projectId })
+          : await resolveScope({ checkoutPath, projectPath, projectId });
 
       return {
         scope,
         projectId,
-        checkoutElsewhere: describeCheckoutLocation(
-          locateCheckout(resolvedHostId, hostId, summaries),
-        ),
+        hostId,
+        checkoutElsewhere,
       };
     } catch (error) {
       log("warn", `could not resolve the project scope: ${describe(error)}`);
@@ -402,14 +430,56 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   const startStills = async (
     scope: ThreadScope,
     deviceQuery: string | null,
+    callerSignal?: AbortSignal,
   ): Promise<{ handle: { lookId: string | null; queued: number }; promise: Promise<string> }> => {
-      // Stills builds on the server's own filesystem; Live does not care.
-      if (scope.checkoutElsewhere !== null) throw new Error(scope.checkoutElsewhere);
+      // Stills on an enrolled remote Mac runs inside that Mac's `bb.host` worker
+      // and transfers bounded PNG frames back to the server's FrameStore + odiff.
+      if (scope.checkoutElsewhere !== null) {
+        if (scope.hostId != null && remote !== undefined) {
+          const remotes = await remote.listRemoteHosts();
+          const targetHost = remotes.find((entry) => entry.id === scope.hostId);
+          if (targetHost !== undefined) {
+            const probes = await getPreflight();
+            const wanted = (deviceQuery ?? settings.stillsDevice).trim();
+            const enqueued = queue.enqueue(
+              {
+                key: {
+                  udid: `remote:${targetHost.id}`,
+                  scopeKey: scope.scope.scopeKey,
+                  deviceKey: wanted === "" ? "default" : wanted,
+                },
+                run: (signal) =>
+                  remote.runStills(ctx, {
+                    hostId: targetHost.id,
+                    scope,
+                    device: wanted === "" ? null : wanted,
+                    odiffPath: probes.odiffPath,
+                    globalThreshold: settings.diffThreshold,
+                    signal,
+                  }),
+              },
+              callerSignal,
+            );
+            detach(
+              () =>
+                enqueued.promise.then((lookId) => {
+                  if (lookId !== "") linkRunToThread(scope.projectId, lookId);
+                  pruneIfDue();
+                }),
+              (error) => log("error", `remote stills run failed: ${describe(error)}`),
+            );
+            return { handle: { lookId: null, queued: enqueued.queued }, promise: enqueued.promise };
+          }
+        }
+        throw new Error(scope.checkoutElsewhere);
+      }
 
       const devices = await driver.list();
       const wanted = deviceQuery ?? settings.stillsDevice;
       const device =
-        wanted.trim() === "" ? pickDefaultDevice(devices) : findDeviceByNameOrUdid(devices, wanted);
+        wanted.trim() === ""
+          ? await resolveOrCreateStillsDevice(driver, devices)
+          : findDeviceByNameOrUdid(devices, wanted);
       if (device === null) {
         throw new Error(
           wanted.trim() === ""
@@ -431,7 +501,21 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
         );
       }
 
-      const project = await detectProject(scope.scope.checkoutPath, candidate, settings.scheme);
+      const detectRequest = {
+        checkoutPath: scope.scope.checkoutPath,
+        relPath: candidate.relPath,
+        scheme: settings.scheme,
+      };
+      const cachedProject = detection.peekFresh(detectRequest);
+      const project =
+        cachedProject !== null &&
+        cachedProject.scheme !== null &&
+        cachedProject.snapshotTestTarget !== null
+          ? cachedProject
+          : await detection.refreshNow(detectRequest);
+      if (project === null) {
+        throw new Error(`Could not inspect ${candidate.relPath} with xcodebuild.`);
+      }
       const scheme = project.scheme;
       if (scheme === null) {
         // Twelve schemes must not silently resolve to one.
@@ -449,7 +533,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
       const head = await gitHead(scope.scope.checkoutPath);
       const probes = await getPreflight();
-      const scale = 3;
+      const scale = scaleForDevice(device);
       const derived = join(dataDir, "derived", scope.scope.scopeKey);
       const key = deviceKey({
         name: device.name,
@@ -458,35 +542,38 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
         arch: process.arch,
       });
 
-      const enqueued = queue.enqueue({
-        key: { udid: device.udid, scopeKey: scope.scope.scopeKey, deviceKey: key },
-        run: (signal) =>
-          runAndCompare(
-            ctx,
-            {
-              scopeKey: scope.scope.scopeKey,
-              projectId: scope.projectId,
-              checkoutPath: scope.scope.checkoutPath,
-              device: { udid: device.udid, name: device.name, osVersion: device.osVersion },
-              scale,
-              commitSha: head.commitSha,
-              branch: head.branch,
-              target: {
-                projectRelPath: project.relPath,
-                shape: project.shape,
-                scheme,
-                // Composed from the device inside the run.
-                destination: "",
-                derivedDataPath: derived,
-                resultBundlePath: join(derived, "results"),
+      const enqueued = queue.enqueue(
+        {
+          key: { udid: device.udid, scopeKey: scope.scope.scopeKey, deviceKey: key },
+          run: (signal) =>
+            runAndCompare(
+              ctx,
+              {
+                scopeKey: scope.scope.scopeKey,
+                projectId: scope.projectId,
+                checkoutPath: scope.scope.checkoutPath,
+                device: { udid: device.udid, name: device.name, osVersion: device.osVersion },
+                scale,
+                commitSha: head.commitSha,
+                branch: head.branch,
+                target: {
+                  projectRelPath: project.relPath,
+                  shape: project.shape,
+                  scheme,
+                  // Composed from the device inside the run.
+                  destination: "",
+                  derivedDataPath: derived,
+                  resultBundlePath: join(derived, "results"),
+                },
+                testTargetName: project.snapshotTestTarget,
+                odiffPath: probes.odiffPath,
+                globalThreshold: settings.diffThreshold,
               },
-              testTargetName: project.snapshotTestTarget,
-              odiffPath: probes.odiffPath,
-              globalThreshold: settings.diffThreshold,
-            },
-            signal,
-          ),
-      });
+              signal,
+            ),
+        },
+        callerSignal,
+      );
 
       detach(
         () =>
@@ -510,14 +597,22 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   /**
    * The host id of the machine running bb, resolved once.
    *
-   * The `Host` DTO carries no "this is the server's own host" flag, so it is
-   * derived by writing a nonce file under the plugin's own data directory and
-   * asking each host whether that exact absolute path exists. Cached in kv, so
-   * it survives a reload.
+   * Prefers `bb.sdk.system.config().primaryHostId` (zero disk writes, zero
+   * remote path probes), falling back to the legacy nonce-file probe only when
+   * `system.config` is unavailable or returns null.
    */
   let serverHostId: string | null = null;
   const resolveHostId = async (): Promise<string | null> => {
     if (serverHostId !== null) return serverHostId;
+    try {
+      const primary = (await bb.sdk.system.config()).primaryHostId ?? null;
+      if (primary !== null) {
+        serverHostId = primary;
+        return serverHostId;
+      }
+    } catch {
+      // Older bb hosts or test harnesses without `system.config` fall back below.
+    }
     const hosts = await bb.sdk.hosts.list();
     serverHostId = await resolveServerHostId({
       pluginDataDir: dataDir,
@@ -544,8 +639,43 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
   const rememberThread = (thread: { id: string; projectId: string }): void => {
     lastActiveThread.set(thread.projectId, { threadId: thread.id, at: Date.now() });
   };
+  const forgetThread = (thread: { id: string; projectId?: string }): void => {
+    if (disposed) return;
+    unlinkThread(db, thread.id);
+    for (const key of scopeCache.keys()) {
+      if (key.startsWith(`${thread.id}|`)) scopeCache.delete(key);
+    }
+    for (const [projectId, entry] of lastActiveThread) {
+      if (entry.threadId === thread.id) lastActiveThread.delete(projectId);
+    }
+  };
   bb.events.on("thread.active", ({ thread }) => rememberThread(thread));
   bb.events.on("thread.idle", ({ thread }) => rememberThread(thread));
+  bb.events.on("thread.archived", ({ thread }) => forgetThread(thread));
+  bb.events.on("thread.deleted", ({ thread }) => forgetThread(thread));
+  bb.events.on("experimental_host.deleted", () => {
+    if (disposed) return;
+    scopeCache.clear();
+    publish("look");
+  });
+
+  const unsubscribeRealtime: Array<() => void> = [];
+  for (const event of ["host:changed", "project:changed", "environment:changed"] as const) {
+    try {
+      const unsub = bb.sdk.subscribe({
+        event,
+        callback: () => {
+          if (disposed) return;
+          scopeCache.clear();
+          if (event === "project:changed") detection.clear();
+          publish("look");
+        },
+      });
+      if (typeof unsub === "function") unsubscribeRealtime.push(unsub);
+    } catch {
+      // Test harnesses that do not stub `bb.sdk.subscribe` stay functional.
+    }
+  }
 
   const linkRunToThread = (projectId: string, lookId: string): void => {
     const recent = lastActiveThread.get(projectId);
@@ -557,7 +687,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   // Host-owned confirmations are serialized so two destructive prompts cannot
   // race each other in one thread.
-  let hostConfirmationInFlight = false;
+  const confirmationsInFlight = new Set<string>();
 
   const confirmInThread = async (
     threadId: string,
@@ -588,6 +718,22 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   let demoState: DemoState | null = null;
   let reserveFrameBytes: (incomingBytes: number) => Promise<void> = async () => {};
+  const recordings = new RecordingManager({
+    pluginId: bb.pluginId,
+    recordingsDir: join(dataDir, "recordings"),
+    getAddress: () => live.address(),
+    onChanged: () => publish("live"),
+    onError: (message) => log("warn", message),
+  });
+  const remote =
+    host.hostClient === undefined
+      ? undefined
+      : createRemoteSimBridge({
+          hostClient: host.hostClient,
+          listHosts: async () =>
+            (await bb.sdk.hosts.list()).map((entry) => ({ id: entry.id, name: entry.name })),
+          serverHostId: () => resolveHostId(),
+        });
 
   const ctx: Ctx = {
     pluginId: bb.pluginId,
@@ -601,9 +747,9 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     live,
     driver,
     leases: {
-      acquire: (threadId) => {
-        const device = live.currentDevice();
-        return leases.acquire(device?.udid ?? "none", threadId);
+      acquire: (threadId, udid) => {
+        const key = udid ?? live.currentDevice()?.udid ?? "none";
+        return leases.acquire(key, threadId);
       },
     },
     log,
@@ -612,6 +758,7 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     scopeForInvocation,
     gitHead,
     recentDestinations: (limit) => host.recentDestinations(limit),
+    bootedSimulators: () => host.bootedSimulators(),
 
     rawSettings: () => settingsApi.get(),
 
@@ -706,8 +853,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       async enqueue(scope, deviceQuery) {
         return (await startStills(scope, deviceQuery)).handle;
       },
-      async run(scope, deviceQuery) {
-        const started = await startStills(scope, deviceQuery);
+      async run(scope, deviceQuery, signal) {
+        const started = await startStills(scope, deviceQuery, signal);
         const lookId = await started.promise;
         const look = getLook(db, lookId);
         return look === null ? null : summarizeLook(ctx, look);
@@ -724,14 +871,13 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
      */
     /** Ask a human, in the composer, before a destructive server action. */
     async confirmAction(hints, consent) {
-      if (hostConfirmationInFlight) return false;
       const threadId = confirmationThread(hints);
-      if (threadId === null) return false;
-      hostConfirmationInFlight = true;
+      if (threadId === null || confirmationsInFlight.has(threadId)) return false;
+      confirmationsInFlight.add(threadId);
       try {
         return await confirmInThread(threadId, consent);
       } finally {
-        hostConfirmationInFlight = false;
+        confirmationsInFlight.delete(threadId);
       }
     },
 
@@ -749,13 +895,13 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       publish("look");
     },
 
-    async writeOnboardingFiles(files) {
-      const scope = await scopeForThread(null);
-      if (scope === null) return [];
+    async writeOnboardingFiles(scope, files) {
       const root = scope.scope.checkoutPath;
+      const hostId = scope.hostId ?? undefined;
       const written: string[] = [];
       for (const file of files) {
         const result = await bb.sdk.files.write({
+          ...(hostId === undefined ? {} : { hostId }),
           path: `${root}/${file.relPath}`,
           rootPath: root,
           content: file.contents,
@@ -766,6 +912,8 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
       return written;
     },
 
+    recordings,
+    ...(remote === undefined ? {} : { remote }),
     isDisposed,
   };
 
@@ -895,6 +1043,67 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
     { auth: "local" },
   );
 
+  /**
+   * Finalized MP4 screen recording download, streamed directly off disk.
+   *
+   * `?id=rec_<16 hex>`. Validated strictly against `RECORDING_ID_PATTERN` and
+   * opened with `O_NOFOLLOW` after realpath containment inside
+   * `<dataDir>/recordings`.
+   */
+  bb.http.route(
+    "GET",
+    "/recording",
+    async (context) => {
+      const id = context.req.query("id") ?? "";
+      if (!RECORDING_ID_PATTERN.test(id)) {
+        return context.text("Not found", 404);
+      }
+      const reqSignal = (context.req as { raw?: { signal?: AbortSignal } }).raw?.signal;
+      if (reqSignal?.aborted) {
+        return context.text("Aborted", 499 as never);
+      }
+      const opened = await recordings.openDownload(id);
+      if (opened === null) {
+        return context.text("This recording is no longer on disk.", 404);
+      }
+      if (reqSignal?.aborted) {
+        await opened.handle.close().catch(() => undefined);
+        return context.text("Aborted", 499 as never);
+      }
+      const safeFilename = simhost.sanitizeRecordingFilename(
+        opened.filename,
+        `simulator-${id}.mp4`,
+      );
+      try {
+        const nodeStream = opened.handle.createReadStream({ autoClose: true });
+        if (reqSignal !== undefined) {
+          const onAbort = (): void => {
+            nodeStream.destroy();
+          };
+          reqSignal.addEventListener("abort", onAbort, { once: true });
+          nodeStream.once("close", () => {
+            reqSignal.removeEventListener("abort", onAbort);
+          });
+        }
+        const stream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Length": String(opened.bytes),
+            "Content-Disposition": `attachment; filename="${safeFilename}"`,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      } catch (error) {
+        await opened.handle.close().catch(() => undefined);
+        throw error;
+      }
+    },
+    { auth: "local" },
+  );
+
   // ---------------------------------------------------------------------------
   // Background service
   // ---------------------------------------------------------------------------
@@ -1003,14 +1212,17 @@ export async function installSimulators(bb: BbPluginApi, host: SimulatorHost): P
 
   // `bb.cli.register` is one-per-plugin, so these are handed to the host and
   // dispatched as `bb xcode sim <verb>` rather than registered here.
-  host.mountCli(makeCli(ctx));
+  const simCommands = makeCliCommands(ctx);
+  host.mountCli(makeCli(ctx, simCommands), simCommands);
 
   // ---------------------------------------------------------------------------
   // Teardown
   // ---------------------------------------------------------------------------
 
   bb.onDispose(() => {
+    for (const unsub of unsubscribeRealtime) unsub();
     flush.cancel();
+    recordings.dispose();
     leases.releaseAll();
     queue.abortAll();
     detach(

@@ -7,7 +7,7 @@
  * On error the durable state stays on screen. A panel that blanks during a
  * reconnect has told the user their run vanished.
  */
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   useBbContext,
   useRealtime,
@@ -69,19 +69,42 @@ export interface OnboardPlan {
   searched: string | null;
 }
 
+export interface BaselineInfo {
+  lookId: string | null;
+  setAt: number | null;
+  setBy: string | null;
+  commitSha: string | null;
+  identityCount: number;
+}
+
 interface Snapshot {
   summary: LookSummary | null;
   plan: OnboardPlan | null;
+  baseline: BaselineInfo | null;
   error: string | null;
 }
 
-const EMPTY: Snapshot = { summary: null, plan: null, error: null };
+type ScopeHints = { threadId: string | null; projectId: string | null };
+
+const EMPTY: Snapshot = { summary: null, plan: null, baseline: null, error: null };
 let snapshot: Snapshot = EMPTY;
 const listeners = new Set<() => void>();
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 let rpc: Rpc | null = null;
+const mountedScopes = new Map<symbol, ScopeHints>();
 let inFlight = false;
-let queued = false;
+let hasQueued = false;
+let queuedLookId: string | undefined = undefined;
+let requestSeq = 0;
+let lastRequestKey = "";
+
+function activeScopeHints(): ScopeHints {
+  let latestScoped: ScopeHints | null = null;
+  for (const scope of mountedScopes.values()) {
+    if (scope.threadId !== null || scope.projectId !== null) latestScoped = scope;
+  }
+  return latestScoped ?? { threadId: null, projectId: null };
+}
 
 function emit(patch: Partial<Snapshot>): void {
   snapshot = { ...snapshot, ...patch };
@@ -91,27 +114,40 @@ function emit(patch: Partial<Snapshot>): void {
 function refresh(lookId?: string): void {
   const client = rpc;
   if (client === null) return;
+  const scope = activeScopeHints();
+  const nextKey = `${scope.threadId ?? ""}|${scope.projectId ?? ""}|${lookId ?? ""}`;
+  if (nextKey !== lastRequestKey) {
+    lastRequestKey = nextKey;
+    requestSeq += 1;
+  }
   if (inFlight) {
-    queued = true;
+    hasQueued = true;
+    queuedLookId = lookId;
     return;
   }
   inFlight = true;
+  const seq = ++requestSeq;
   Promise.allSettled([
-    client.call("stillsLatest", lookId === undefined ? {} : { lookId }),
-    client.call("onboardPlan", {}),
+    client.call("stillsLatest", lookId === undefined ? scope : { lookId, ...scope }),
+    client.call("onboardPlan", scope),
+    client.call("baselineShow", scope),
   ])
-    .then(([latest, plan]) => {
+    .then(([latest, plan, baseline]) => {
+      if (seq !== requestSeq) return;
       const patch: Partial<Snapshot> = { error: null };
       if (latest.status === "fulfilled") patch.summary = latest.value as LookSummary;
       else patch.error = describe(latest.reason);
       if (plan.status === "fulfilled") patch.plan = plan.value as OnboardPlan;
+      if (baseline.status === "fulfilled") patch.baseline = baseline.value as BaselineInfo;
       emit(patch);
     })
     .finally(() => {
       inFlight = false;
-      if (queued) {
-        queued = false;
-        refresh();
+      if (hasQueued) {
+        const nextLookId = queuedLookId;
+        hasQueued = false;
+        queuedLookId = undefined;
+        refresh(nextLookId);
       }
     });
 }
@@ -123,8 +159,12 @@ function describe(error: unknown): string {
 export function resetStillsStore(): void {
   snapshot = EMPTY;
   rpc = null;
+  mountedScopes.clear();
   inFlight = false;
-  queued = false;
+  hasQueued = false;
+  queuedLookId = undefined;
+  requestSeq += 1;
+  lastRequestKey = "";
   listeners.clear();
 }
 
@@ -141,7 +181,8 @@ export function isOnboarded(plan: OnboardPlan | null): boolean {
 export function useStills(lookId?: string) {
   const client = useRpc<typeof rpcContract>();
   const { threadId, projectId } = useBbContext();
-  rpc = client;
+  const scopeTokenRef = useRef<symbol | null>(null);
+  scopeTokenRef.current ??= Symbol("stills-scope");
 
   const value = useSyncExternalStore(
     (listener) => {
@@ -152,15 +193,27 @@ export function useStills(lookId?: string) {
     () => snapshot,
   );
 
-  useEffect(() => refresh(lookId), [lookId]);
+  useEffect(() => {
+    rpc = client;
+    const token = scopeTokenRef.current!;
+    mountedScopes.set(token, { threadId: threadId ?? null, projectId: projectId ?? null });
+    refresh(lookId);
+    return () => {
+      mountedScopes.delete(token);
+      if (mountedScopes.size > 0) refresh();
+    };
+  }, [client, lookId, threadId, projectId]);
 
   useRealtime("simulator-changed", (payload: unknown) => {
     if ((payload as { kind?: string } | null)?.kind === "look") refresh(lookId);
   });
 
   const connection = useRealtimeConnectionState();
+  const prevConnection = useRef(connection);
   useEffect(() => {
-    if (connection === "connected") refresh(lookId);
+    const previous = prevConnection.current;
+    prevConnection.current = connection;
+    if (previous !== "connected" && connection === "connected") refresh(lookId);
   }, [connection, lookId]);
 
   const run = useCallback(async () => {
@@ -175,29 +228,38 @@ export function useStills(lookId?: string) {
   const setBaseline = useCallback(async () => {
     const current = snapshot.summary?.lookId;
     if (current == null) return;
-    await client.call("baselineSet", { lookId: current });
+    const result = (await client.call("baselineSet", { lookId: current, threadId, projectId })) as {
+      ok: boolean;
+    };
+    if (!result.ok) throw new Error("Could not set that run as the baseline.");
     refresh();
-  }, [client]);
+  }, [client, projectId, threadId]);
 
   const acceptIdentity = useCallback(
     async (identity: string) => {
       const current = snapshot.summary?.lookId;
       if (current == null) return;
-      await client.call("stillsAcceptIdentity", { lookId: current, identity });
+      const result = (await client.call("stillsAcceptIdentity", {
+        lookId: current,
+        identity,
+        threadId,
+        projectId,
+      })) as { ok: boolean };
+      if (!result.ok) throw new Error("Could not accept that preview as the baseline.");
       refresh();
     },
-    [client],
+    [client, projectId, threadId],
   );
 
   const applyOnboarding = useCallback(async () => {
-    const result = (await client.call("onboardApply", {})) as {
+    const result = (await client.call("onboardApply", { threadId, projectId })) as {
       written: string[];
       error: string | null;
     };
     if (result.error !== null) throw new Error(result.error);
     refresh();
     return result;
-  }, [client]);
+  }, [client, projectId, threadId]);
 
   return useMemo(
     () => ({ ...value, run, setBaseline, acceptIdentity, applyOnboarding, refresh: () => refresh(lookId) }),

@@ -10,6 +10,7 @@ declare module "*/sim-host.mjs" {
   export const SECRET_HEADER: string;
   export const MAX_CONTROL_BODY_BYTES: number;
   export const MAX_SCRUBBED_JSON_BYTES: number;
+  export const MAX_SNAPSHOT_RESPONSES: number;
   export function createFilteredServer(
     middleware: unknown,
     secret: string,
@@ -20,6 +21,7 @@ declare module "*/sim-host.mjs" {
   export function isAllowed(method: string, path: string): boolean;
   export function isWebSocketAllowed(path: string): boolean;
   export function isStreamRoute(path: string): boolean;
+  export function loopbackStreamOrigin(origin: unknown): string | null;
   export function authorize(args: {
     path: string;
     header: unknown;

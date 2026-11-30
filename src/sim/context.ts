@@ -19,6 +19,8 @@ import type { LeaseOutcome } from "./lease.js";
 export interface ThreadScope {
   scope: Scope;
   projectId: string;
+  /** Which bb host owns this checkout, or `null` when unspecified. */
+  hostId?: string | null;
   /** `null` when the checkout is on this machine or we could not tell. */
   checkoutElsewhere: string | null;
 }
@@ -66,7 +68,7 @@ export interface Ctx {
    * simulator, and a person tapping while an agent drives interleaves exactly
    * the same way two agents do.
    */
-  leases: { acquire(threadId: string | null): LeaseOutcome };
+  leases: { acquire(threadId: string | null, udid?: string | null): LeaseOutcome };
   log(level: "info" | "warn" | "error", message: string): void;
   publish(kind: "look" | "live"): void;
   /**
@@ -97,6 +99,8 @@ export interface Ctx {
    * simulator it means out loud.
    */
   recentDestinations(limit: number): readonly import("./pick.js").RunDestination[];
+  /** Cached booted simulators already observed by the build tracker's collector. */
+  bootedSimulators?(): ReadonlyArray<{ udid: string; name: string; os: string }>;
   /**
    * The machine the simulators run on, and every other enrolled machine.
    *
@@ -135,7 +139,7 @@ export interface Ctx {
      * told the user nothing. Every other caller enqueues and watches the panel,
      * which is the surface that explains the wait.
      */
-    run(scope: ThreadScope, device: string | null): Promise<StillsSummary | null>;
+    run(scope: ThreadScope, device: string | null, signal?: AbortSignal): Promise<StillsSummary | null>;
   };
   /** Resolve a real thread, then ask through host-owned UI. */
   confirmAction(
@@ -153,8 +157,11 @@ export interface Ctx {
   /** The demo banner state, when one is armed and unexpired. */
   demo(): import("./demos.js").DemoBannerState | null;
   setDemo(state: import("./demos.js").DemoBannerState | null): void;
-  /** Write the onboarding files into the checkout, through bb.sdk.files. */
-  writeOnboardingFiles(files: ReadonlyArray<{ relPath: string; contents: string }>): Promise<string[]>;
+  /** Write the onboarding files into the resolved checkout, through bb.sdk.files. */
+  writeOnboardingFiles(
+    scope: ThreadScope,
+    files: ReadonlyArray<{ relPath: string; contents: string }>,
+  ): Promise<string[]>;
   /**
    * Write a stored frame to a path on the machine that invoked the CLI.
    *
@@ -168,6 +175,10 @@ export interface Ctx {
     rootPath: string,
     frameId: string,
   ): Promise<{ ok: true; path: string } | { ok: false; reason: string }>;
+  /** Server-owned MP4 recording session manager (`serve-sim` 0.1.49+). */
+  recordings?: import("./recording.js").RecordingManager;
+  /** Authenticated `bb.host` bridge for simulators and Stills on other enrolled Macs. */
+  remote?: import("./remote-sim.js").RemoteSimBridge;
   isDisposed(): boolean;
 }
 
@@ -178,4 +189,18 @@ export function dataDirOf(db: Db): string {
 
 export function framesRootOf(db: Db): string {
   return join(dataDirOf(db), "frames");
+}
+
+/** Normalize optional/nullable scope hints for `scopeForInvocation`. */
+export function cleanScopeHints(hints?: {
+  threadId?: string | null;
+  projectId?: string | null;
+  cwd?: string | null;
+} | null): { threadId?: string; projectId?: string; cwd?: string } {
+  if (!hints) return {};
+  return {
+    ...(typeof hints.threadId === "string" && hints.threadId !== "" ? { threadId: hints.threadId } : {}),
+    ...(typeof hints.projectId === "string" && hints.projectId !== "" ? { projectId: hints.projectId } : {}),
+    ...(typeof hints.cwd === "string" && hints.cwd !== "" ? { cwd: hints.cwd } : {}),
+  };
 }

@@ -16,6 +16,7 @@ import { XcodePanel } from "./XcodePanel";
 import { PanelOptionsMenu } from "./PanelOptionsMenu";
 import { SimulatorsPanel } from "./sim/SimulatorsPanel";
 import { DevicePicker } from "./sim/DevicePicker";
+import { runRemoteBoot, runRemoteCapture } from "./sim/live-actions";
 import { useLive } from "./sim/useLive";
 import { PANEL_PATH, subPathForTab, tabOf, type Tab } from "./sim/route";
 
@@ -70,6 +71,8 @@ function HeaderDevicePicker({ compact }: { compact: boolean }) {
       devices={live.devices}
       liveUdid={live.state?.device?.udid ?? null}
       onPick={(udid) => void live.start(udid)}
+      onRemoteCapture={(hostId, udid) => runRemoteCapture(live, hostId, udid)}
+      onRemoteBoot={(hostId, udid) => runRemoteBoot(live, hostId, udid)}
       label={compact ? null : (live.state?.device?.name ?? "Choose a simulator")}
     />
   );
@@ -94,7 +97,11 @@ function SegmentButton({
       aria-label={label}
       variant={active ? "secondary" : "ghost"}
       size="sm"
-      className="h-7 gap-1.5 px-2 pointer-coarse:h-9 pointer-coarse:px-2.5"
+      className={
+        compact
+          ? "h-7 gap-1 px-1.5 pointer-coarse:h-9 pointer-coarse:px-2"
+          : "h-7 gap-1.5 px-2 pointer-coarse:h-9 pointer-coarse:px-2.5"
+      }
       onClick={onClick}
     >
       <Icon name={icon} className="size-3.5" />

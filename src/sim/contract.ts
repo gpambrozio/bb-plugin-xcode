@@ -13,6 +13,7 @@
  */
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { simUdidSchema } from "../host/contract.js";
 import { stepSchema } from "./steps.js";
 
 export const probeSchema = z
@@ -64,6 +65,30 @@ export const liveDeviceSchema = z
   .object({ udid: z.string(), name: z.string(), osVersion: z.string() })
   .strict();
 
+export const remoteSimDeviceSchema = z
+  .object({
+    udid: simUdidSchema,
+    name: z.string(),
+    state: z.string(),
+    osVersion: z.string(),
+    platform: z.string(),
+    family: z.string(),
+    isAvailable: z.boolean(),
+    lastBootedAt: z.number().nullable(),
+  })
+  .strict();
+
+export const remoteMachineDevicesSchema = z
+  .object({
+    hostId: z.string(),
+    name: z.string(),
+    online: z.boolean(),
+    devices: z.array(remoteSimDeviceSchema),
+    bootedUdids: z.array(z.string()),
+    error: z.string().nullable(),
+  })
+  .strict();
+
 export const devicesSchema = z
   .object({
     devices: z.array(deviceSchema),
@@ -71,16 +96,11 @@ export const devicesSchema = z
     suggested: liveDeviceSchema.nullable(),
     hasDrivableRuntime: z.boolean(),
     installedPlatforms: z.array(z.string()),
-    /**
-     * Where these simulators live, and every other enrolled machine.
-     *
-     * Simulators run on the machine that runs the bb server; the plugin has
-     * no remote-execution or tunnelling path to another Mac's CoreSimulator
-     * (see SECURITY.md), so other machines are *named* rather than offered —
-     * an honest disabled row beats a picker that pretends.
-     */
+    /** Where these local simulators live, plus every other enrolled machine. */
     machine: z.string().nullable(),
     otherMachines: z.array(z.string()),
+    /** Simulators discovered on enrolled remote Macs over authenticated `bb.host` RPC. */
+    remoteMachines: z.array(remoteMachineDevicesSchema),
     /** A failed `simctl list` is never "no devices exist". */
     error: z.string().nullable(),
   })
@@ -328,9 +348,41 @@ export const onboardPlanSchema = z
   })
   .strict();
 
+const scopeHintId = z.string().max(200).nullable().optional();
+
+export const savedRecordingSchema = z
+  .object({
+    id: z.string(),
+    udid: z.string(),
+    deviceName: z.string(),
+    bytes: z.number(),
+    startedAt: z.number(),
+    endedAt: z.number(),
+    durationMs: z.number(),
+    filename: z.string(),
+    downloadUrl: z.string(),
+  })
+  .strict();
+
+export const recordingStateSchema = z
+  .object({
+    recording: z.boolean(),
+    udid: z.string().nullable(),
+    deviceName: z.string().nullable(),
+    startedAt: z.number().nullable(),
+    last: savedRecordingSchema.nullable(),
+  })
+  .strict();
+
 export const rpcContract = defineRpcContract({
   doctor: {
-    input: z.object({ refresh: z.boolean().optional() }).strict(),
+    input: z
+      .object({
+        refresh: z.boolean().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: doctorSchema,
   },
   devices: {
@@ -345,7 +397,7 @@ export const rpcContract = defineRpcContract({
    * right, where a silent one reads as a broken panel.
    */
   simPick: {
-    input: z.object({ threadId: z.string().nullable() }).strict(),
+    input: z.object({ threadId: z.string().max(200).nullable() }).strict(),
     output: z
       .object({
         device: liveDeviceSchema.nullable(),
@@ -385,8 +437,8 @@ export const rpcContract = defineRpcContract({
       .object({
         erase: z.string().optional(),
         shutdown: z.string().optional(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: liveStateSchema,
@@ -397,35 +449,128 @@ export const rpcContract = defineRpcContract({
       .object({
         label: z.string().max(120).optional(),
         settleMs: z.number().int().min(0).max(5000).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ frame: frameSchema, summary: z.string() }).strict(),
   },
   /** The Frames strip: the last captures from this device, newest first. */
   liveFrames: {
-    input: z.object({ limit: z.number().int().min(1).max(48).optional() }).strict(),
+    input: z
+      .object({
+        limit: z.number().int().min(1).max(48).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z.object({ frames: z.array(frameSchema) }).strict(),
+  },
+  /** Current MP4 screen recording status and most recent finalized clip. */
+  liveRecordStatus: {
+    input: z.null(),
+    output: recordingStateSchema,
+  },
+  /** Start recording the live simulator screen to MP4 via serve-sim's native AVAssetWriter. */
+  liveRecordStart: {
+    input: z
+      .object({
+        codec: z.enum(["h264", "hevc"]).optional(),
+        fps: z.number().int().min(1).max(120).optional(),
+        threadId: scopeHintId,
+      })
+      .strict(),
+    output: z
+      .object({
+        recording: z.boolean(),
+        udid: z.string(),
+        deviceName: z.string(),
+        startedAt: z.number(),
+      })
+      .strict(),
+  },
+  /** Stop the active MP4 recording and return its download URL and metadata. */
+  liveRecordStop: {
+    input: z.union([
+      z.null(),
+      z
+        .object({
+          threadId: scopeHintId,
+        })
+        .strict(),
+    ]),
+    output: savedRecordingSchema,
+  },
+  /** Boot a simulator on an enrolled remote Mac over `bb.host` (requires confirmation). */
+  remoteSimBoot: {
+    input: z
+      .object({
+        hostId: z.string().min(1).max(200),
+        udid: simUdidSchema,
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }).strict(),
+  },
+  /** Shut down a simulator on an enrolled remote Mac over `bb.host` (requires confirmation). */
+  remoteSimShutdown: {
+    input: z
+      .object({
+        hostId: z.string().min(1).max(200),
+        udid: simUdidSchema,
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }).strict(),
+  },
+  /** Capture a bounded JPEG screenshot from a booted simulator on an enrolled remote Mac. */
+  remoteSimCapture: {
+    input: z
+      .object({
+        hostId: z.string().min(1).max(200),
+        udid: simUdidSchema,
+        label: z.string().max(120).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
+    output: z.object({ frame: frameSchema, summary: z.string() }).strict(),
   },
   /** Enqueue a render. Returns immediately with the look id. */
   stillsRun: {
     input: z
       .object({
         scope: z.enum(["changed", "all"]).optional(),
-        device: z.string().optional(),
-        threadId: z.string().nullable().optional(),
-        projectId: z.string().nullable().optional(),
+        device: z.string().max(128).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
       })
       .strict(),
     output: z.object({ lookId: z.string().nullable(), queued: z.number(), error: z.string().nullable() }).strict(),
   },
   /** The latest run for this scope, or the nothing-has-run-yet state. */
   stillsLatest: {
-    input: z.object({ lookId: z.string().optional() }).strict(),
+    input: z
+      .object({
+        lookId: z.string().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: lookSummarySchema,
   },
   /** One preview's frames over time, newest first. */
   stillsIdentityHistory: {
-    input: z.object({ identity: z.string(), limit: z.number().int().min(1).max(60).optional() }).strict(),
+    input: z
+      .object({
+        identity: z.string(),
+        limit: z.number().int().min(1).max(60).optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z
       .object({
         identity: z.string(),
@@ -445,11 +590,26 @@ export const rpcContract = defineRpcContract({
   },
   /** Accept one identity's new truth without accepting the other 147. */
   stillsAcceptIdentity: {
-    input: z.object({ lookId: z.string(), identity: z.string() }).strict(),
+    input: z
+      .object({
+        lookId: z.string(),
+        identity: z.string(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z.object({ ok: z.boolean() }).strict(),
   },
   baselineShow: {
-    input: z.null(),
+    input: z.union([
+      z.null(),
+      z
+        .object({
+          threadId: scopeHintId,
+          projectId: scopeHintId,
+        })
+        .strict(),
+    ]),
     output: z
       .object({
         lookId: z.string().nullable(),
@@ -461,11 +621,22 @@ export const rpcContract = defineRpcContract({
       .strict(),
   },
   baselineSet: {
-    input: z.object({ lookId: z.string() }).strict(),
+    input: z
+      .object({
+        lookId: z.string(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z.object({ ok: z.boolean(), replaced: z.string().nullable() }).strict(),
   },
   baselineClear: {
-    input: z.null(),
+    input: z
+      .object({
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z.object({ ok: z.boolean() }).strict(),
   },
   onboardPlan: {
@@ -474,11 +645,24 @@ export const rpcContract = defineRpcContract({
      * and is looking at a terminal. The panel never sets it: a mount must not
      * hold a handler open for the tens of seconds `xcodebuild -list` takes.
      */
-    input: z.object({ project: z.string().optional(), wait: z.boolean().optional() }).strict(),
+    input: z
+      .object({
+        project: z.string().optional(),
+        wait: z.boolean().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: onboardPlanSchema,
   },
   onboardApply: {
-    input: z.object({ project: z.string().optional() }).strict(),
+    input: z
+      .object({
+        project: z.string().optional(),
+        threadId: scopeHintId,
+        projectId: scopeHintId,
+      })
+      .strict(),
     output: z.object({ written: z.array(z.string()), manualSteps: z.array(z.string()), error: z.string().nullable() }).strict(),
   },
   /**
@@ -489,7 +673,7 @@ export const rpcContract = defineRpcContract({
    * never lie.
    */
   bannerState: {
-    input: z.object({ threadId: z.string().nullable() }).strict(),
+    input: z.object({ threadId: z.string().max(200).nullable() }).strict(),
     output: z
       .object({
         rows: z.array(
@@ -524,9 +708,7 @@ export const rpcContract = defineRpcContract({
       .strict(),
   },
   purgeApply: {
-    input: z
-      .object({ threadId: z.string().nullable().optional(), projectId: z.string().nullable().optional() })
-      .strict(),
+    input: z.object({ threadId: scopeHintId, projectId: scopeHintId }).strict(),
     output: z.object({ looks: z.number(), bytes: z.number() }).strict(),
   },
   /**
